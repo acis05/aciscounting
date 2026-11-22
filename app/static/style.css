@@ -54,3 +54,4 @@ html{font-size:15px;-webkit-text-size-adjust:100%}body{font-family:Inter,ui-sans
 .nav-sub.pro-locked{opacity:.65}
 
 button:disabled,.actions button:disabled{background:#e5e7eb!important;color:#737b86!important;border-color:#d4d7dc!important;cursor:not-allowed!important;opacity:.9;box-shadow:none!important}
+.counter-accounts{margin:14px 0;padding:14px;border:1px solid #d9e7df;border-radius:12px}.counter-row{display:grid;grid-template-columns:minmax(140px,2fr) minmax(110px,1fr) auto;gap:8px;margin:8px 0}.counter-row select,.counter-row input{width:100%;min-width:0}@media(max-width:560px){.counter-row{grid-template-columns:1fr 1fr auto}}

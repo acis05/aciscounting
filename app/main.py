@@ -61,7 +61,7 @@ with engine.begin() as connection:
    connection.execute(sqltext(f'ALTER TABLE {table} ADD COLUMN {col} {sql}'))
  if 'print_templates' in inspect(connection).get_table_names() and 'settings' not in {c['name'] for c in inspect(connection).get_columns('print_templates')}:
   connection.execute(sqltext("ALTER TABLE print_templates ADD COLUMN settings TEXT DEFAULT '{}'"))
-app=FastAPI(title='aciscounting.id',version='2.1.0')
+app=FastAPI(title='aciscounting.id',version='2.2.0')
 app.add_middleware(SessionMiddleware,secret_key=os.getenv('SECRET_KEY','DEV_ONLY_CHANGE_THIS_SECRET'),https_only=os.getenv('COOKIE_SECURE','false').lower()=='true',same_site='lax')
 ROOT=os.path.dirname(__file__);tplfilter=lambda v: json.loads(v or '{}');app.mount('/static',StaticFiles(directory=ROOT+'/static'),name='static');tpl=Jinja2Templates(directory=ROOT+'/templates');tpl.env.filters['from_json']=tplfilter
 @app.exception_handler(HTTPException)
@@ -231,6 +231,20 @@ def stockout(s,doc,item,warehouse,qty):
  cost=(totalv/totalq) if totalq>0 else D(0)
  value=dec(cost*qty);move(s,doc,item,warehouse,-qty,-value);return value
 
+def invoice_outstanding(s,cid,invoice):
+ """Outstanding for an invoice using explicit invoice-linked posted receipts/payments."""
+ if invoice.company_id!=cid or invoice.kind not in ('sale','purchase') or invoice.status!='posted':return ZERO
+ p=json.loads(invoice.payload or '{}')
+ if p.get('pay_cash'):return ZERO
+ total=dec(p.get('amount',0))
+ settle_kind='sale_receipt' if invoice.kind=='sale' else 'purchase_payment'
+ settlements=s.query(Document).filter_by(company_id=cid,kind=settle_kind,status='posted',party_id=invoice.party_id).all()
+ used=sum((dec(json.loads(d.payload or '{}').get('amount',0)) for d in settlements if int(json.loads(d.payload or '{}').get('invoice_id') or 0)==invoice.id),ZERO)
+ return_kind='sale_return' if invoice.kind=='sale' else 'purchase_return'
+ returns=s.query(Document).filter_by(company_id=cid,kind=return_kind,status='posted').all()
+ credited=sum((dec(json.loads(d.payload or '{}').get('amount',0)) for d in returns if int(json.loads(d.payload or '{}').get('source_id') or 0)==invoice.id),ZERO)
+ return max(ZERO,total-used-credited)
+
 def post(s,doc):
  if doc.status!='draft':raise HTTPException(400,'Hanya draft yang dapat diposting')
  if doc.kind=='depreciation':raise HTTPException(403,'Aset tetap dinonaktifkan')
@@ -243,10 +257,35 @@ def post(s,doc):
   latest=s.query(func.max(Stock.date)).filter_by(company_id=doc.company_id).scalar()
   if latest and doc.date<latest:raise HTTPException(400,'Transaksi stok tidak boleh mundur tanggal; gunakan tanggal terkini')
  p=json.loads(doc.payload);amount=dec(p.get('amount',0));qty=D(str(p.get('qty',0)));item=int(p.get('item_id') or 0);wh=int(doc.warehouse_id or 0);k=doc.kind;E=[]
- if k=='cash_in':E=[(account_for(s,doc.company_id,p.get('cash_bank_account','1000'),('cash','bank')).code,amount,0),(p.get('account','4000'),0,amount)]
- elif k=='cash_out':E=[(p.get('account','6000'),amount,0),(account_for(s,doc.company_id,p.get('cash_bank_account','1000'),('cash','bank')).code,0,amount)]
- elif k=='bank_in':E=[(account_for(s,doc.company_id,p.get('cash_bank_account','1010'),('bank',)).code,amount,0),(p.get('account','4000'),0,amount)]
- elif k=='bank_out':E=[(p.get('account','6000'),amount,0),(account_for(s,doc.company_id,p.get('cash_bank_account','1010'),('bank',)).code,0,amount)]
+ if k in ('sale_receipt','purchase_payment'):
+  if amount<=0:raise HTTPException(400,'Nominal pembayaran harus lebih besar dari nol')
+  invoice_id=int(p.get('invoice_id') or 0)
+  if not invoice_id:raise HTTPException(400,'Pilih faktur outstanding untuk alokasi pembayaran')
+  if invoice_id:
+   invoice=owned(s,Document,invoice_id,doc.company_id)
+   expected='sale' if k=='sale_receipt' else 'purchase'
+   if invoice.kind!=expected or invoice.status!='posted' or invoice.party_id!=doc.party_id:raise HTTPException(400,'Faktur tidak sesuai pelanggan/pemasok atau belum posting')
+   invoice_control=json.loads(invoice.payload or '{}').get('control_account') or ('1100' if k=='sale_receipt' else '2000')
+   if p.get('control_account')!=invoice_control:raise HTTPException(400,'Akun Piutang/Hutang harus sama dengan akun pada faktur')
+   if doc.date<invoice.date:raise HTTPException(400,'Tanggal pembayaran tidak boleh sebelum tanggal faktur')
+   if amount>invoice_outstanding(s,doc.company_id,invoice):raise HTTPException(400,'Nominal melebihi sisa tagihan faktur')
+
+ if k in ('cash_in','cash_out','bank_in','bank_out'):
+  cash_code=account_for(s,doc.company_id,p.get('cash_bank_account') or ('1000' if k.startswith('cash') else '1010'),('cash','bank')).code
+  counter_lines=p.get('counter_lines')
+  if not isinstance(counter_lines,list) or not counter_lines:counter_lines=[{'account':p.get('account') or ('4000' if k.endswith('_in') else '6000'),'amount':str(amount)}]
+  if len(counter_lines)>100:raise HTTPException(400,'Maksimal 100 baris akun lawan')
+  counter=[]
+  for line in counter_lines:
+   code=str(line.get('account') or '').strip();value=dec(line.get('amount',0))
+   a=account_for(s,doc.company_id,code)
+   if account_type(a) in ('cash','bank','receivable','payable'):raise HTTPException(400,'Akun lawan Kas/Bank tidak boleh Kas, Bank, Piutang atau Hutang; gunakan modul khusus')
+   if value<=0:raise HTTPException(400,'Setiap nominal akun lawan harus positif')
+   counter.append((a.code,value))
+  total=sum((v for _,v in counter),ZERO)
+  if amount!=total:raise HTTPException(400,'Total akun lawan harus sama dengan nominal Kas/Bank')
+  if k.endswith('_in'):E=[(cash_code,amount,0)]+[(code,0,v) for code,v in counter]
+  else:E=[(code,v,0) for code,v in counter]+[(cash_code,0,amount)]
  elif k in ('sale','purchase','sale_return','purchase_return'):
   items=p.get('items',[])
   if not isinstance(items,list) or not items:raise HTTPException(400,'Tambahkan minimal satu baris barang atau jasa')
@@ -970,7 +1009,13 @@ def documents(req:Request,kind:str,view:str='',s=Depends(db)):
  ensure_system_coas(s,u.company_id);s.commit()
  items=s.query(Document).filter(Document.company_id==u.company_id,Document.kind.in_(('cash_in','bank_in') if kind=='cash_in' else ('cash_out','bank_out') if kind=='cash_out' else (kind,))).order_by(Document.id.desc()).all()
  lists={k:s.query(Master).filter_by(company_id=u.company_id,kind=k).all() for k in ('customer','supplier','item','warehouse','coa','asset','salesman')}
- return page(req,s,KINDS[kind],kind=kind,items=items,lists=lists,kind_label=KINDS[kind],list_only=(view=='list'),invoice_sources=s.query(Document).filter_by(company_id=u.company_id,kind=('sale' if kind=='sale_return' else 'purchase'),status='posted').all() if kind in ('sale_return','purchase_return') else [],doc_details={d.id:json.loads(d.payload) for d in items},imported_count=req.query_params.get('imported',''))
+ invoice_choices=[]
+ if kind in ('sale_receipt','purchase_payment'):
+  invoice_kind='sale' if kind=='sale_receipt' else 'purchase'
+  for inv in s.query(Document).filter_by(company_id=u.company_id,kind=invoice_kind,status='posted').order_by(Document.date.desc(),Document.id.desc()).all():
+   balance=invoice_outstanding(s,u.company_id,inv)
+   if balance>0:invoice_choices.append({'id':inv.id,'party_id':inv.party_id,'number':inv.number,'remaining':float(balance),'control':json.loads(inv.payload or '{}').get('control_account') or ('1100' if kind=='sale_receipt' else '2000')})
+ return page(req,s,KINDS[kind],kind=kind,items=items,lists=lists,invoice_choices=invoice_choices,kind_label=KINDS[kind],list_only=(view=='list'),invoice_sources=s.query(Document).filter_by(company_id=u.company_id,kind=('sale' if kind=='sale_return' else 'purchase'),status='posted').all() if kind in ('sale_return','purchase_return') else [],doc_details={d.id:json.loads(d.payload) for d in items},imported_count=req.query_params.get('imported',''))
 LINE_KINDS=('sale','purchase','sale_return','purchase_return')
 async def form_payload(req,s,cid,kind):
  form=await req.form()
@@ -1002,7 +1047,13 @@ async def form_payload(req,s,cid,kind):
   return {'entries':entries}
  if kind in ('transfer','adjust'):
   return {'item_id':int(form.get('single_item_id') or 0),'qty':str(form.get('single_qty') or 0),'amount':str(form.get('single_amount') or 0),'to_warehouse':int(form.get('to_warehouse') or 0),'adjustment_account':str(form.get('adjustment_account') or '1201')}
- return {'amount':str(form.get('amount') or 0),'account':form.get('account') or '6000','bank':form.get('bank') or '1010','cash_bank_account':form.get('cash_bank_account') or ('1000' if kind.startswith('cash_') else '1010'),'control_account':form.get('control_account') or ('1100' if kind=='sale_receipt' else '2000')}
+ if kind in ('cash_in','cash_out','bank_in','bank_out'):
+  codes=form.getlist('counter_account[]');amounts=form.getlist('counter_amount[]')
+  if len(codes)!=len(amounts):raise HTTPException(400,'Baris akun lawan tidak lengkap')
+  lines=[{'account':code,'amount':str(value)} for code,value in zip(codes,amounts) if code]
+  if not lines:raise HTTPException(400,'Minimal satu akun lawan harus diisi')
+  return {'amount':str(form.get('amount') or 0),'cash_bank_account':form.get('cash_bank_account') or '1000','counter_lines':lines}
+ return {'amount':str(form.get('amount') or 0),'bank':form.get('bank') or '1010','control_account':form.get('control_account') or ('1100' if kind=='sale_receipt' else '2000'),'invoice_id':int(form.get('invoice_id') or 0)}
 
 @app.post('/documents/{kind}')
 async def document_add(req:Request,kind:str,number:str=Form(...),date_value:str=Form(...,alias='date'),party_id:int=Form(0),warehouse_id:int=Form(0),memo:str=Form(''),payload:str=Form('{}'),s=Depends(db)):
@@ -1024,6 +1075,11 @@ def unlock_posted_document(s,u,x):
  because the inventory costing engine uses moving-average valuation.
  """
  if x.status!='posted':return
+ if x.kind in ('sale','purchase'):
+  payment_kind='sale_receipt' if x.kind=='sale' else 'purchase_payment'
+  for payment in s.query(Document).filter_by(company_id=u.company_id,kind=payment_kind,status='posted').all():
+   if int(json.loads(payment.payload or '{}').get('invoice_id') or 0)==x.id:
+    raise HTTPException(400,'Faktur sudah memiliki pembayaran. Batalkan pembayaran terlebih dahulu sebelum mengubah faktur.')
  c=s.get(Company,u.company_id)
  if c.locked_through and x.date<=c.locked_through:
   raise HTTPException(400,'Periode sudah dikunci; transaksi tidak dapat diubah')
@@ -1092,10 +1148,6 @@ def document_delete(req:Request,kind:str,did:int,s=Depends(db)):
 def document_post(req:Request,kind:str,did:int,s=Depends(db)):
  u=user(req,s);authorize(s,u,'post','documents');x=owned(s,Document,did,u.company_id)
  if x.kind!=kind:raise HTTPException(404)
- if not is_pro(s,u.company_id) and kind in ('sale','purchase'):
-  for line in json.loads(x.payload or '{}').get('items',[]):
-   item=master(s,u.company_id,'item',int(line.get('item_id') or 0))
-   if json.loads(item.extra or '{}').get('type','goods')=='goods':raise HTTPException(403,'Faktur barang dengan mutasi stok tersedia di PRO; paket FREE dapat memakai jasa')
  try:post(s,x);audit(s,u,'post','document',x.id,x.number);s.commit()
  except:s.rollback();raise
  return go('/documents/'+kind)
