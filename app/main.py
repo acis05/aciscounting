@@ -30,6 +30,8 @@ Session=sessionmaker(bind=engine,expire_on_commit=False)
 Base=declarative_base(); ph=PasswordHasher()
 class User(Base):
  __tablename__='users';id=Column(Integer,primary_key=True);email=Column(String(200),unique=True,nullable=False);name=Column(String(120));password=Column(String(300));company_id=Column(Integer,ForeignKey('companies.id'));suspended=Column(Boolean,default=False);must_change_password=Column(Boolean,default=False)
+class UsageEvent(Base):
+ __tablename__='usage_events';id=Column(Integer,primary_key=True);user_id=Column(Integer,index=True,nullable=False);company_id=Column(Integer,index=True,nullable=False);action=Column(String(40),nullable=False);created_at=Column(DateTime,default=datetime.utcnow,index=True)
 class Company(Base):
  __tablename__='companies';id=Column(Integer,primary_key=True);name=Column(String(150),nullable=False);theme=Column(String(30),default='ocean');locked_through=Column(String(10),default='');cutoff_date=Column(String(10),default='');plan=Column(String(10),default='free');pro_until=Column(String(10),default='')
 class Master(Base):
@@ -61,7 +63,7 @@ with engine.begin() as connection:
    connection.execute(sqltext(f'ALTER TABLE {table} ADD COLUMN {col} {sql}'))
  if 'print_templates' in inspect(connection).get_table_names() and 'settings' not in {c['name'] for c in inspect(connection).get_columns('print_templates')}:
   connection.execute(sqltext("ALTER TABLE print_templates ADD COLUMN settings TEXT DEFAULT '{}'"))
-app=FastAPI(title='aciscounting.id',version='2.2.0')
+app=FastAPI(title='aciscounting.id',version='2.3.0')
 app.add_middleware(SessionMiddleware,secret_key=os.getenv('SECRET_KEY','DEV_ONLY_CHANGE_THIS_SECRET'),https_only=os.getenv('COOKIE_SECURE','false').lower()=='true',same_site='lax')
 ROOT=os.path.dirname(__file__);tplfilter=lambda v: json.loads(v or '{}');app.mount('/static',StaticFiles(directory=ROOT+'/static'),name='static');tpl=Jinja2Templates(directory=ROOT+'/templates');tpl.env.filters['from_json']=tplfilter
 @app.exception_handler(HTTPException)
@@ -150,11 +152,15 @@ def authorize(s,u,action,module=None):
  if action not in rules.get(role,{'read'}):raise HTTPException(403,'Hak akses tidak cukup untuk tindakan ini')
 def audit(s,u,action,entity,entity_id,detail=''):
  s.add(Activity(company_id=u.company_id,user_id=u.id,action=action,entity=entity,entity_id=entity_id,detail=str(detail)[:3000]))
+def usage(s,u,action):
+ s.add(UsageEvent(user_id=u.id,company_id=u.company_id,action=action))
 def go(path):return RedirectResponse(path,status_code=303)
 def page(req,s,title,**ctx):
  try:u=user(req,s)
  except HTTPException:u=None
  c=s.get(Company,u.company_id) if u else None
+ if u and req.url.path.startswith('/reports/'):
+  usage(s,u,'report');s.commit()
  return tpl.TemplateResponse('app.html',{'request':req,'title':title,'user':u,'company':c,'cash':cash,'today':date.today().isoformat(),'plan_label':('PRO' if u and is_pro(s,u.company_id) else 'FREE'),'pro_until':(c.pro_until if c else ''),**ctx})
 ACCOUNTS=[('1000','Kas','cash'),('1010','Bank','bank'),('1100','Piutang Usaha','receivable'),('1200','Persediaan','asset'),('1500','Aset Tetap','asset'),('1590','Akumulasi Penyusutan','contra_asset'),('2000','Hutang Usaha','payable'),('3000','Modal','equity'),('3090','Opening Balance Equity','equity'),('3100','Laba Ditahan','equity'),('4000','Penjualan','income'),('4010','Retur Penjualan','contra_income'),('5000','HPP','cogs'),('6000','Beban Operasional','expense'),('6100','Beban Penyusutan','expense'),('1201','Selisih Persediaan','expense'),('1150','PPN Masukan','asset'),('2100','PPN Keluaran','liability')]
 def seed(s,cid):
@@ -584,7 +590,7 @@ def register(req:Request,name:str=Form(...),email:str=Form(...),password:str=For
  if len(password)<10:raise HTTPException(400,'Password minimal 10 karakter')
  if not name.strip() or not company.strip():raise HTTPException(400,'Nama dan perusahaan wajib diisi')
  if s.query(User).filter_by(email=email).first():raise HTTPException(400,'Email sudah terdaftar')
- c=Company(name=company[:150]);s.add(c);s.flush();u=User(name=name[:120],email=email,password=ph.hash(password),company_id=c.id);s.add(u);seed(s,c.id);s.commit();req.session.clear();req.session['uid']=u.id;return go('/')
+ c=Company(name=company[:150]);s.add(c);s.flush();u=User(name=name[:120],email=email,password=ph.hash(password),company_id=c.id);s.add(u);seed(s,c.id);s.flush();usage(s,u,'register');usage(s,u,'login');s.commit();req.session.clear();req.session['uid']=u.id;return go('/')
 @app.get('/login')
 def loginpage(req:Request,s=Depends(db)):return page(req,s,'Login')
 @app.post('/login')
@@ -595,7 +601,7 @@ def login(req:Request,email:str=Form(...),password:str=Form(...),s=Depends(db)):
  except Exception:valid=False
  if not valid:raise HTTPException(401,'Email atau password salah')
  if u.suspended:raise HTTPException(403,'Akun ditangguhkan, hubungi admin')
- req.session.clear();req.session['uid']=u.id;return go('/account/password' if u.must_change_password else '/')
+ usage(s,u,'login');s.commit();req.session.clear();req.session['uid']=u.id;return go('/account/password' if u.must_change_password else '/')
 @app.post('/logout')
 def logout(req:Request):req.session.clear();return go('/login')
 # Presets are recommendations; existing accounts are never overwritten.
@@ -974,7 +980,7 @@ def access_add(req:Request,name:str=Form(...),email:str=Form(...),password:str=F
  if len(password)<10:raise HTTPException(400,'Password minimal 10 karakter')
  if s.query(User).filter_by(email=email.strip().lower()).first():raise HTTPException(400,'Email sudah terdaftar')
  x=User(company_id=u.company_id,name=name[:120],email=email.strip().lower(),password=ph.hash(password));s.add(x);s.flush()
- s.add(MemberRole(company_id=u.company_id,user_id=x.id,role=role));audit(s,u,'create','user',x.id,email);s.commit();return go('/access')
+ usage(s,x,'register');s.add(MemberRole(company_id=u.company_id,user_id=x.id,role=role));audit(s,u,'create','user',x.id,email);s.commit();return go('/access')
 @app.post('/access/rules')
 async def access_rules(req:Request,s=Depends(db)):
  u=user(req,s);authorize(s,u,'manage','access');f=await req.form()
@@ -1388,6 +1394,37 @@ def platform_admin_login(req:Request,email:str=Form(...),password:str=Form(...))
 def platform_admin_logout(req:Request):
  admin_required(req);req.session.clear();return go('/platform-admin/login')
 
+def usage_time(v):
+ return (v+timedelta(hours=7)).strftime('%d/%m/%Y %H:%M WIB') if v else 'Belum tercatat'
+def monitoring(s):
+ events={}
+ for uid,action,first,last in s.query(UsageEvent.user_id,UsageEvent.action,func.min(UsageEvent.created_at),func.max(UsageEvent.created_at)).group_by(UsageEvent.user_id,UsageEvent.action):
+  events.setdefault(uid,{})[action]=(first,last)
+ audits={}
+ for uid,action,entity,last,count in s.query(Activity.user_id,Activity.action,Activity.entity,func.max(Activity.created_at),func.count(Activity.id)).group_by(Activity.user_id,Activity.action,Activity.entity):
+  audits.setdefault(uid,[]).append((action,entity,last,count))
+ return events,audits
+def last_seen(events,audits,uid):
+ dates=[v[1] for v in events.get(uid,{}).values()]+[v[2] for v in audits.get(uid,[])];return max((d for d in dates if d),default=None)
+@app.get('/platform-admin/user/{uid}/activity')
+def admin_activity(req:Request,uid:int,s=Depends(db)):
+ admin_required(req);u=s.get(User,uid)
+ if not u:raise HTTPException(404,'Pengguna tidak ditemukan')
+ c=s.get(Company,u.company_id);events,audits=monitoring(s);ev=events.get(uid,{});au=audits.get(uid,[])
+ def done(action,entity=None):return any(a==action and (entity is None or e==entity) for a,e,_,_ in au)
+ steps=[('Akun terdaftar',True),('Login tercatat','login' in ev),('Tanggal mulai pakai perusahaan',bool(c and c.cutoff_date)),('Mengatur COA',any(e=='coa' and a in ('create','edit','preset','import') for a,e,_,_ in au)),('Input master data',any(e in ('customer','supplier','item') and a in ('create','import') for a,e,_,_ in au)),('Membuat / impor transaksi',done('create','document') or done('import','document')),('Posting transaksi',done('post','document')),('Membuka laporan','report' in ev)]
+ counts=s.query(Document.kind,func.count(Document.id)).filter_by(company_id=u.company_id).group_by(Document.kind).all()
+ masters=s.query(Master.kind,func.count(Master.id)).filter_by(company_id=u.company_id).group_by(Master.kind).all()
+ out=['<!doctype html><html lang="id"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Monitoring Aktivitas</title><style>body{font:15px system-ui;background:#f3f7f4;color:#183a2c;max-width:900px;margin:auto;padding:24px}section{background:white;padding:20px;margin:16px 0;border-radius:14px}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:8px;border-bottom:1px solid #ddd}a{color:#087e50}progress{width:100%;accent-color:#087e50}</style><a href="/platform-admin">← Panel Admin</a><h1>Monitoring Aktivitas</h1><section><h2>'+escape(u.email)+'</h2><p>'+escape(c.name if c else '-')+'</p><p>Daftar: '+usage_time(ev.get('register',(None,None))[0])+'<br>Login terakhir: '+usage_time(ev.get('login',(None,None))[1])+'<br>Aktivitas terakhir tercatat: '+usage_time(last_seen(events,audits,uid))+'</p></section>']
+ n=sum(ok for _,ok in steps);out.append(f'<section><h2>Progress penggunaan: {n}/8 ({round(n/8*100)}%)</h2><progress value="{n}" max="8"></progress>')
+ for label,ok in steps:out.append('<p>'+('✓ ' if ok else '○ ')+escape(label)+(' — Selesai' if ok else ' — Belum tercatat')+'</p>')
+ out.append('</section><section><h2>Statistik perusahaan (semua anggota)</h2><table>')
+ for k,n in masters+counts:out.append(f'<tr><td>{escape(k)}</td><td>{n}</td></tr>')
+ out.append('</table></section><section><h2>50 aktivitas terakhir pengguna</h2><table><tr><th>Waktu WIB</th><th>Tindakan</th><th>Modul</th></tr>')
+ rows=[(x.created_at,x.action,x.entity) for x in s.query(Activity).filter_by(user_id=uid,company_id=u.company_id).order_by(Activity.created_at.desc()).limit(50)]+[(x.created_at,x.action,'aplikasi') for x in s.query(UsageEvent).filter_by(user_id=uid,company_id=u.company_id).order_by(UsageEvent.created_at.desc()).limit(50)]
+ for when,action,entity in sorted(rows,key=lambda r:r[0] or datetime.min,reverse=True)[:50]:out.append(f'<tr><td>{usage_time(when)}</td><td>{escape(action or "")}</td><td>{escape(entity or "")}</td></tr>')
+ out.append('</table><p>Riwayat login dan laporan mulai tercatat sejak v2.3. Tidak menampilkan nominal atau isi transaksi.</p></section></html>');return HTMLResponse(''.join(out))
+
 def admin_html(req,s,notice=''):
  admin_required(req)
  companies=s.query(Company).order_by(Company.id.desc()).all()
@@ -1395,12 +1432,17 @@ def admin_html(req,s,notice=''):
  for u in users:users_by_company.setdefault(u.company_id,[]).append(u)
  out=['<!doctype html><html lang="id"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Panel Admin aciscounting.id</title><style>body{font:14px system-ui;background:#f3f7f4;color:#183a2c;margin:0;padding:24px}main{max-width:1150px;margin:auto}header{display:flex;justify-content:space-between}section{background:white;padding:20px;margin:16px 0;border-radius:14px;box-shadow:0 2px 10px #1231}table{width:100%;border-collapse:collapse}th,td{text-align:left;border-bottom:1px solid #ddd;padding:9px}button,input{padding:8px;border-radius:6px}button{background:#087f51;color:white;border:0;cursor:pointer}form{display:inline-block;margin:3px}.muted{color:#65786d}.danger{background:#a33}.scroll{overflow:auto}</style><main><header><h1>Panel Admin aciscounting.id</h1><form action="/platform-admin/logout" method="post"><button>Keluar</button></form></header><p class="muted">Aktivasi PRO manual · Rp299.000/tahun · Akun baru otomatis FREE</p>']
  if notice:out.append('<section>'+escape(notice)+'</section>')
+ events,audits=monitoring(s)
+ active=sum(bool(last_seen(events,audits,u.id) and last_seen(events,audits,u.id)>=datetime.utcnow()-timedelta(days=7)) for u in users)
+ pro=sum(is_pro(s,c.id) for c in companies)
+ out.append(f'<section><h2>Ringkasan penggunaan</h2><p>Total pengguna: <b>{len(users)}</b> · Perusahaan FREE: <b>{len(companies)-pro}</b> · PRO: <b>{pro}</b> · Pengguna aktif tercatat 7 hari: <b>{active}</b></p></section>')
  out.append('<section class="scroll"><table><tr><th>Perusahaan</th><th>Pengguna</th><th>Paket</th><th>PRO sampai</th><th>Tindakan</th></tr>')
  for c in companies:
   plan='PRO' if is_pro(s,c.id) else 'FREE'
   out.append('<tr><td>'+escape(c.name)+'<br><small>#'+str(c.id)+'</small></td><td>')
   for u in users_by_company.get(c.id,[]):
    out.append('<div>'+escape(u.email)+' — '+escape(u.name or '')+(' (SUSPEND)' if u.suspended else '')+'<br>')
+   out.append('<p>Login: '+usage_time(events.get(u.id,{}).get('login',(None,None))[1])+'<br>Aktivitas: '+usage_time(last_seen(events,audits,u.id))+'<br><a href="/platform-admin/user/'+str(u.id)+'/activity">Detail Aktivitas</a></p>')
    out.append('<form method="post" action="/platform-admin/user/'+str(u.id)+'/reset"><button>Reset Password</button></form>')
    out.append('<form method="post" action="/platform-admin/user/'+str(u.id)+'/suspend"><button class="danger">'+('Aktifkan' if u.suspended else 'Suspend')+'</button></form></div>')
   out.append('</td><td>'+plan+'</td><td>'+escape(c.pro_until or '-')+'</td><td>')
