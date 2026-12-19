@@ -13,7 +13,7 @@ from app.permissions import APP_VERSION, business_today
 class AccessIntegrationTests(unittest.TestCase):
     setUp=fixture.TransactionsTests.setUp
     save=fixture.TransactionsTests.save
-    post=fixture.TransactionsTests.post
+    assert_recorded=fixture.TransactionsTests.assert_recorded
 
     def add_sales(self):
         email=str(uuid.uuid4())+'@example.com'
@@ -46,8 +46,13 @@ class AccessIntegrationTests(unittest.TestCase):
         self.assertIn('JU-VISIBLE',overview); self.assertNotIn('KM-HIDDEN',overview)
         fields={'number':'JU-MEMBER','date':'19/12/2026','account[]':['6000','1000'],'debit[]':['500','0'],'credit[]':['0','500'],'line_party_id[]':['0','0']}
         self.assertEqual(member.post('/documents/journal',data=fields,follow_redirects=False).status_code,303)
-        for action in ('edit','delete','post','reopen'):
+        for action in ('edit','delete'):
             self.assertEqual(member.post(f'/documents/journal/{visible}/{action}',data=fields,follow_redirects=False).status_code,403)
+        for action in ('post','reopen'):
+            self.assertEqual(member.post(f'/documents/journal/{visible}/{action}',data=fields,follow_redirects=False).status_code,410)
+        with Session() as s:
+            d=s.query(Document).filter_by(company_id=self.cid,number='JU-MEMBER').one()
+            self.assertEqual(d.status,'posted')
         self.assertEqual(member.post('/documents/cash_in',data={'number':'NO','date':'19/12/2026'},follow_redirects=False).status_code,403)
         self.assertEqual(member.get('/documents/sale/template.xlsx').status_code,403)
         self.assertEqual(member.get('/reports/profit').status_code,200)
@@ -66,23 +71,26 @@ class AccessIntegrationTests(unittest.TestCase):
         self.assertEqual(member.post('/access/rules',data={'role':'sales','rules_version':APP_VERSION},follow_redirects=False).status_code,403)
         self.assertEqual(member.post('/access/add',data={'name':'No','email':'no@example.com','password':'TestPassword2026','role':'viewer'},follow_redirects=False).status_code,403)
 
-    def test_posted_requires_post_permission(self):
-        did=self.save('journal','JU-POSTED',{'account[]':['6000','1000'],'debit[]':['50','0'],'credit[]':['0','50'],'line_party_id[]':['0','0']})
-        self.post('journal',did)
+    def test_direct_edit_delete_use_crud_only(self):
+        did=self.save('journal','JU-RECORDED',{'account[]':['6000','1000'],'debit[]':['50','0'],'credit[]':['0','50'],'line_party_id[]':['0','0']})
         member,_=self.add_sales()
         self.save_rules(**{'documents/journal_view':'1','documents/journal_edit':'1','documents/journal_delete':'1'})
-        self.assertEqual(member.post(f'/documents/journal/{did}/reopen',follow_redirects=False).status_code,403)
-        self.assertEqual(member.post(f'/documents/journal/{did}/delete',follow_redirects=False).status_code,403)
-        with Session() as s:self.assertEqual(s.get(Document,did).status,'posted')
-        self.save_rules(**{'documents/journal_view':'1','documents/journal_edit':'1','documents/journal_delete':'1','documents/journal_post':'1'})
-        self.assertEqual(member.post(f'/documents/journal/{did}/reopen',follow_redirects=False).status_code,303)
-        with Session() as s:self.assertEqual(s.get(Document,did).status,'draft')
+        self.assertEqual(member.post(f'/documents/journal/{did}/reopen',follow_redirects=False).status_code,410)
+        fields={'number':'JU-RECORDED','date':'19/12/2026','account[]':['6000','1000'],'debit[]':['70','0'],'credit[]':['0','70'],'line_party_id[]':['0','0']}
+        r=member.post(f'/documents/journal/{did}/edit',data=fields,follow_redirects=False)
+        self.assertEqual(r.status_code,303,r.text)
+        self.assert_recorded('journal',did)
+        r=member.post(f'/documents/journal/{did}/delete',follow_redirects=False)
+        self.assertEqual(r.status_code,303,r.text)
+        with Session() as s:self.assertIsNone(s.get(Document,did))
 
     def test_plan_expired_falls_back_to_free(self):
         with Session.begin() as s:
             c=s.get(Company,self.cid);c.plan='pro';c.pro_until=(business_today()-timedelta(days=1)).isoformat()
         html=self.client.get('/settings/plan').text
         self.assertIn('FREE · PRO berakhir',html)
+        self.assertIn('Rp388.000',html)
+        self.assertIn('Rp388.000',self.client.get('/settings/upgrade').text)
         self.assertEqual(self.client.get('/documents/sale/template.xlsx').status_code,403)
 
 if __name__=='__main__':

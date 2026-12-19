@@ -8,7 +8,7 @@
 - `railway.json` runs uvicorn on `$PORT`. Keep a single web replica for this SQLite-free PostgreSQL deployment until session/locking is reviewed.
 - Open `/platform-admin/login` to manage companies and users.
 - Registration `/register` defaults to FREE. Login `/login` uses email/password.
-- Admin PRO activation is manual (payment gateway is NOT integrated); price Rp299.000/year. Renewals extend from the current expiry if active.
+- Admin PRO activation is manual (payment gateway is NOT integrated); price Rp388.000/year. Renewals extend from the current expiry if active.
 - Admin password reset displays a temporary password once; it must be changed on next login. Share temporary passwords through a secure private channel.
 - No self-service email recovery or email verification is implemented. Add before public production.
 
@@ -33,7 +33,7 @@
 - FREE: transfer gudang, penyesuaian barang, retur penjualan dan retur pembelian ditandai (PRO), diarahkan ke halaman Upgrade dan diblokir di endpoint akses dokumen.
 - FREE: seluruh ekspor laporan Excel/PDF diblokir di server dan tombol ekspor disembunyikan; tampilan HTML tetap tersedia kecuali Arus Kas.
 - Barang: nilai saldo awal otomatis dari Qty Awal × Harga Pokok Awal per unit, tanpa input Saldo Awal (Rp) tersendiri. Nilai jurnal pembukaan dihitung backend.
-- Pengaturan → Upgrade ke PRO berisi manfaat PRO, Rp299.000/tahun dan tautan WhatsApp 0878-8453-8950.
+- Pengaturan → Upgrade ke PRO berisi manfaat PRO, Rp388.000/tahun dan tautan WhatsApp 0878-8453-8950.
 - Upgrade PRO masih manual melalui panel admin; tidak ada pembayaran otomatis atau konfirmasi pembayaran di aplikasi.
 
 Lakukan backup database dan uji pada Railway staging sebelum deploy publik.

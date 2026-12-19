@@ -1,3 +1,5 @@
+> Catatan historis. Alur draft/posting dan izin Posting sudah digantikan oleh pencatatan otomatis dan CRUD di v2.6; lihat README_UPDATE_v2.6.md.
+
 # aciscounting.id v2.5 — Informasi Paket & Hak Akses per Modul
 
 Basis: seluruh source v2.4 (bugfix, multi-gudang, impor Excel, serta monitoring admin dari v2.3). Tidak ada penggantian desain, file database, kredensial, atau konfigurasi Railway.

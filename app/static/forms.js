@@ -259,3 +259,12 @@ document.querySelectorAll('[data-permission-row]').forEach(row=>{
   view.addEventListener('change',update);
   update();
 });
+
+// v2.6: edit/detail links open the form directly, without changing stored data.
+(() => {
+  const id=location.hash.slice(1);
+  if(/^doc-\d+$/.test(id)){
+    const detail=document.getElementById(id);
+    if(detail && detail.tagName==='DETAILS'){detail.open=true;detail.scrollIntoView({block:'nearest'});}
+  }
+})();

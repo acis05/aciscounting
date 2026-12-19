@@ -45,14 +45,15 @@ class TransactionsTests(unittest.TestCase):
         if expect!=303:return response
         with Session() as s:
             doc=s.query(Document).filter_by(company_id=self.cid,number=num).one()
-            return doc.id
+            did=doc.id
+        self.assert_recorded(kind,did)
+        return did
 
-    def post(self,kind,did):
-        response=self.client.post(f'/documents/{kind}/{did}/post',follow_redirects=False)
-        self.assertEqual(response.status_code,303,response.text)
+    def assert_recorded(self,kind,did):
         with Session() as s:
             entries=s.query(Journal).filter_by(doc_id=did).all()
             self.assertEqual(sum(x.debit for x in entries),sum(x.credit for x in entries))
+            if kind not in ('transfer','adjust'):self.assertTrue(entries)
             self.assertEqual(s.get(Document,did).status,'posted')
 
     def lines(self,kind):
@@ -71,7 +72,7 @@ class TransactionsTests(unittest.TestCase):
         result=self.client.post(f'/documents/journal/{did}/edit',data={'number':'JU-1','date':'20/12/2026',**fields},follow_redirects=False)
         self.assertEqual(result.status_code,303)
         self.assertIn('Simpan Perubahan',self.client.get('/documents/journal').text)
-        self.post('journal',did)
+        self.assert_recorded('journal',did)
 
     def test_journal_parties(self):
         with Session.begin() as s:
@@ -79,7 +80,7 @@ class TransactionsTests(unittest.TestCase):
             s.add(p);s.flush();p2=p.id
         did=self.save('journal','JU-P',{'account[]':['1100','1100','4000'],'debit[]':['100','100','0'],
                  'credit[]':['0','0','200'],'line_party_id[]':[str(self.customer),str(p2),'0']})
-        self.post('journal',did)
+        self.assert_recorded('journal',did)
         with Session() as s:
             ids=[j.id for j in s.query(Journal).filter_by(doc_id=did)]
             self.assertEqual({p.party_id for p in s.query(JournalParty).filter(JournalParty.journal_id.in_(ids))},{self.customer,p2})
@@ -88,15 +89,15 @@ class TransactionsTests(unittest.TestCase):
         did=self.save('cash_in','KM-1',{'amount':'999','cash_bank_account':'1000','counter_account[]':['4000','4000'],'counter_amount[]':['100000','200000']})
         with Session() as s:
             self.assertEqual(json.loads(s.get(Document,did).payload)['amount'],'300000.00')
-        self.post('cash_in',did)
+        self.assert_recorded('cash_in',did)
 
     def test_multi_warehouse_and_settlement(self):
         purchase=self.save('purchase','PB-1',self.lines('purchase'))
         html=self.client.get('/documents/purchase').text
         self.assertIn('Gudang default',html);self.assertIn('line-body',html)
-        self.post('purchase',purchase)
+        self.assert_recorded('purchase',purchase)
         sale=self.save('sale','PJ-1',self.lines('sale'))
-        self.post('sale',sale)
+        self.assert_recorded('sale',sale)
         with Session() as s:
             movements=s.query(Stock).filter_by(company_id=self.cid).all()
             self.assertEqual({m.warehouse_id for m in movements},{self.wh1,self.wh2})
@@ -106,12 +107,12 @@ class TransactionsTests(unittest.TestCase):
             pay=self.save(kind,'PAY-'+kind,{'party_id':str(party),'invoice_id':str(did),'amount':'50000','bank':'1010','control_account':control})
             html=self.client.get('/documents/'+kind).text
             self.assertIn('name="control_account"',html)
-            self.post(kind,pay)
+            self.assert_recorded(kind,pay)
         self.assertIn('300.000,00',self.client.get('/reports/receivables').text)
         self.assertIn('800.000,00',self.client.get('/reports/payables').text)
 
     def test_import_invoice_and_rollback(self):
-        for kind in ['sale','purchase']:
+        for kind in ['purchase','sale']:
             res=self.client.get(f'/documents/{kind}/template.xlsx')
             self.assertEqual(res.status_code,200)
             book=load_workbook(io.BytesIO(res.content))
@@ -127,13 +128,93 @@ class TransactionsTests(unittest.TestCase):
             self.assertEqual(res.status_code,303,res.text)
             with Session() as s:
                 d=s.query(Document).filter_by(company_id=self.cid,number='IMP-'+kind).one()
-                self.assertEqual(d.status,'draft')
+                self.assertEqual(d.status,'posted')
+                self.assertGreater(s.query(Journal).filter_by(doc_id=d.id).count(),0)
                 self.assertEqual([i['warehouse_id'] for i in json.loads(d.payload)['items']],[self.wh1,self.wh2])
             # Existing number or invalid row must leave all unrelated new invoices unsaved.
             values[0]='NEW-'+kind;ws.append(values);output=io.BytesIO();w.save(output)
             res=self.client.post(f'/documents/{kind}/import',files={'file':('test.xlsx',output.getvalue())},follow_redirects=False)
             self.assertIn(res.status_code,(400,409))
             with Session() as s:self.assertIsNone(s.query(Document).filter_by(company_id=self.cid,number='NEW-'+kind).first())
+
+    def test_invalid_create_and_invalid_edit_atomic(self):
+        fields={'account[]':['6000','1000'],'debit[]':['1000','0'],'credit[]':['0','1000'],'line_party_id[]':['0','0']}
+        bad={**fields,'credit[]':['0','999']}
+        self.save('journal','JU-BAD',bad,400)
+        with Session() as s:self.assertIsNone(s.query(Document).filter_by(company_id=self.cid,number='JU-BAD').first())
+        did=self.save('journal','JU-SAFE',fields)
+        with Session() as s:
+            before=[(j.id,j.debit,j.credit) for j in s.query(Journal).filter_by(doc_id=did).order_by(Journal.id)]
+        r=self.client.post(f'/documents/journal/{did}/edit',data={'number':'JU-CHANGED','date':'19/12/2026',**bad},follow_redirects=False)
+        self.assertEqual(r.status_code,400)
+        with Session() as s:
+            self.assertEqual(s.get(Document,did).number,'JU-SAFE')
+            self.assertEqual(s.get(Document,did).status,'posted')
+            self.assertEqual(before,[(j.id,j.debit,j.credit) for j in s.query(Journal).filter_by(doc_id=did).order_by(Journal.id)])
+        new={**fields,'debit[]':['2000','0'],'credit[]':['0','2000']}
+        r=self.client.post(f'/documents/journal/{did}/edit',data={'number':'JU-SAFE','date':'19/12/2026',**new},follow_redirects=False)
+        self.assertEqual(r.status_code,303,r.text)
+        self.assert_recorded('journal',did)
+        with Session() as s:
+            self.assertEqual(sum(j.debit for j in s.query(Journal).filter_by(doc_id=did)),2000)
+        for endpoint in ('post','reopen'):
+            self.assertEqual(self.client.post(f'/documents/journal/{did}/{endpoint}',follow_redirects=False).status_code,410)
+        r=self.client.post(f'/documents/journal/{did}/delete',follow_redirects=False)
+        self.assertEqual(r.status_code,303)
+        with Session() as s:
+            self.assertIsNone(s.get(Document,did))
+            self.assertEqual(s.query(Journal).filter_by(doc_id=did).count(),0)
+
+    def test_legacy_pending_only_records_after_save(self):
+        fields={'account[]':['6000','1000'],'debit[]':['200','0'],'credit[]':['0','200'],'line_party_id[]':['0','0']}
+        with Session.begin() as s:
+            doc=Document(company_id=self.cid,kind='journal',number='JU-OLD',date='2026-12-19',status='draft',payload=json.dumps({'entries':[{'account':'6000','debit':'200','credit':'0','party_id':0},{'account':'1000','debit':'0','credit':'200','party_id':0}]}))
+            s.add(doc);s.flush();did=doc.id
+        html=self.client.get('/documents/journal').text
+        self.assertIn('belum tercatat',html)
+        with Session() as s:self.assertEqual(s.get(Document,did).status,'draft')
+        r=self.client.post(f'/documents/journal/{did}/edit',data={'number':'JU-OLD','date':'19/12/2026',**fields},follow_redirects=False)
+        self.assertEqual(r.status_code,303,r.text)
+        self.assert_recorded('journal',did)
+
+    def test_edit_full_settlement(self):
+        self.save('purchase','PB-1',self.lines('purchase'))
+        sid=self.save('sale','PJ-1',self.lines('sale'))
+        fields={'party_id':str(self.customer),'invoice_id':str(sid),'amount':'300000','bank':'1010','control_account':'1100'}
+        pid=self.save('sale_receipt','LUNAS',fields)
+        html=self.client.get('/documents/sale_receipt').text
+        self.assertIn('PJ-1',html)
+        r=self.client.post(f'/documents/sale_receipt/{pid}/edit',data={'number':'LUNAS','date':'19/12/2026',**fields},follow_redirects=False)
+        self.assertEqual(r.status_code,303,r.text)
+        self.assert_recorded('sale_receipt',pid)
+        # Overpayment must fail while leaving prior payment intact.
+        r=self.client.post(f'/documents/sale_receipt/{pid}/edit',data={'number':'LUNAS','date':'19/12/2026',**fields,'amount':'300001'},follow_redirects=False)
+        self.assertEqual(r.status_code,400)
+        with Session() as s:
+            self.assertEqual(json.loads(s.get(Document,pid).payload)['amount'],'300000.00')
+            self.assertEqual(s.get(Document,pid).status,'posted')
+
+    def test_import_rolls_back_after_first_recorded_row(self):
+        self.save('purchase','PB-STOCK',self.lines('purchase'))
+        w=Workbook();ws=w.active;ws.append(IMPORT_DOCUMENT_HEADERS['sale'])
+        row=['OK','19/12/2026','C-001','B-001','GD-01',1,10000,0,0,'1100','','kredit','',0,'','']
+        ws.append(row);bad=row.copy();bad[0]='NOT-ENOUGH';bad[5]=10000;ws.append(bad)
+        out=io.BytesIO();w.save(out)
+        with Session() as s:
+            before=s.query(Stock).filter_by(company_id=self.cid).count()
+        r=self.client.post('/documents/sale/import',files={'file':('batch.xlsx',out.getvalue())},follow_redirects=False)
+        self.assertEqual(r.status_code,400,r.text)
+        with Session() as s:
+            self.assertIsNone(s.query(Document).filter_by(company_id=self.cid,number='OK').first())
+            self.assertIsNone(s.query(Document).filter_by(company_id=self.cid,number='NOT-ENOUGH').first())
+            self.assertEqual(s.query(Stock).filter_by(company_id=self.cid).count(),before)
+
+    def test_no_stock_sale_fails_without_document(self):
+        self.save('sale','NO-STOCK',self.lines('sale'),400)
+        with Session() as s:
+            self.assertEqual(s.query(Document).filter_by(company_id=self.cid).count(),0)
+            self.assertEqual(s.query(Journal).filter_by(company_id=self.cid).count(),0)
+
 
 if __name__=='__main__':
     unittest.main()

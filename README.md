@@ -1,3 +1,7 @@
+# aciscounting.id v2.6.0 — Pencatatan Otomatis & Harga PRO Baru
+
+**Panduan versi terbaru:** lihat [README_UPDATE_v2.6.md](README_UPDATE_v2.6.md). Sejak versi ini transaksi langsung tercatat saat disimpan, termasuk impor Excel; tidak ada alur simpan draft, posting manual, atau buka ulang. Harga PRO Rp388.000/tahun/perusahaan. Catatan di bawah adalah riwayat versi terdahulu, bukan petunjuk alur transaksi v2.6.
+
 # aciscounting.id v0.3 — Sistem Akuntansi Simpel
 
 MVP FastAPI + PostgreSQL untuk GitHub dan Railway. Brand/logo Acis dipertahankan.

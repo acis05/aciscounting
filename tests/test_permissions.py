@@ -1,16 +1,16 @@
 import unittest
 from datetime import date
 from app.permissions import (
-    APP_VERSION, MODULES, ACTIONS, ROLES, doc_module, is_allowed,
+    APP_VERSION, PRO_PRICE_IDR, PRO_PRICE_LABEL, MODULES, ACTIONS, ROLES, doc_module, is_allowed,
     role_matrix, matrix_from_form, subscription_info,
 )
 
 class PermissionTests(unittest.TestCase):
     def test_catalog(self):
         self.assertEqual(len(MODULES),39)
-        self.assertEqual(len(ACTIONS),5)
+        self.assertEqual(len(ACTIONS),4)
         self.assertTrue(all(len(k)<=40 for k in MODULES))
-        self.assertEqual(MODULES['documents/journal'][2],('view','create','edit','delete','post'))
+        self.assertEqual(MODULES['documents/journal'][2],('view','create','edit','delete'))
         self.assertEqual(MODULES['masters/customer'][2],('view','create','edit','delete'))
         self.assertEqual(MODULES['reports/profit'][2],('view',))
 
@@ -38,12 +38,14 @@ class PermissionTests(unittest.TestCase):
         self.assertFalse(is_allowed('admin',legacy,'masters/item','edit'))
         self.assertTrue(is_allowed('admin',legacy,'documents/sale','create'))
         self.assertFalse(is_allowed('admin',legacy,'documents/sale','post'))
+        self.assertTrue(is_allowed('admin',legacy,'documents/sale','delete'))
         legacy[('masters/item','edit')]=True
         self.assertTrue(is_allowed('admin',legacy,'masters/item','edit'))
         self.assertFalse(is_allowed('admin',legacy,'masters/customer','edit'))
 
     def test_default_effective_matrix(self):
-        self.assertTrue(role_matrix('admin',{})[('documents/journal','post')])
+        self.assertTrue(role_matrix('admin',{})[('documents/journal','create')])
+        self.assertNotIn(('documents/journal','post'),role_matrix('admin',{}))
         self.assertFalse(role_matrix('viewer',{})[('documents/journal','create')])
         self.assertTrue(role_matrix('viewer',{})[('documents/journal','view')])
         self.assertFalse(role_matrix('viewer',{})[('audit-trail','view')])
@@ -87,6 +89,8 @@ class PermissionTests(unittest.TestCase):
         invalid=subscription_info('pro','invalid',today)
         self.assertEqual(invalid['plan'],'FREE')
         self.assertEqual(invalid['version'],APP_VERSION)
+        self.assertEqual(PRO_PRICE_IDR,388000)
+        self.assertEqual(PRO_PRICE_LABEL,'Rp388.000')
 
 if __name__=='__main__':
     unittest.main()

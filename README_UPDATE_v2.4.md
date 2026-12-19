@@ -1,3 +1,5 @@
+> Catatan historis. Alur draft/posting dan izin Posting sudah digantikan oleh pencatatan otomatis dan CRUD di v2.6; lihat README_UPDATE_v2.6.md.
+
 # aciscounting.id v2.4 — perbaikan transaksi, pencarian dan multi-gudang
 
 Basis: source v2.3 Monitoring Admin Railway. Konfigurasi deployment Railway, database, logo, tema dan monitoring admin sebelumnya dipertahankan.

@@ -5,14 +5,16 @@ are consulted only if that module/action has no new explicit rule.
 """
 from datetime import date, datetime, timezone, timedelta
 
-APP_VERSION = '2.5.0'
+APP_VERSION = '2.6.0'
+PRO_PRICE_IDR = 388000
+PRO_PRICE_LABEL = 'Rp'+f'{PRO_PRICE_IDR:,}'.replace(',','.')
 ROLES = {
     'admin': 'Admin', 'accounting': 'Akuntansi', 'sales': 'Penjualan',
     'purchasing': 'Pembelian', 'viewer': 'Viewer',
 }
-ACTIONS = {'view': 'Lihat', 'create': 'Tambah', 'edit': 'Edit', 'delete': 'Hapus', 'post': 'Posting'}
+ACTIONS = {'view': 'Lihat', 'create': 'Tambah', 'edit': 'Edit', 'delete': 'Hapus'}
 CRUD = ('view','create','edit','delete')
-TRANSACTION = CRUD+('post',)
+TRANSACTION = CRUD
 VIEW = ('view',)
 CHANGE = ('view','edit')
 
@@ -46,7 +48,7 @@ add('Pengaturan', VIEW, [('access','Hak Akses'),('audit-trail','Audit Trail'),('
 
 OWNER_ACTIONS = {'access': ('create','edit')}
 DEFAULTS = {
-    'admin': {'read','write','post'}, 'accounting': {'read','write','post'},
+    'admin': {'read','write'}, 'accounting': {'read','write'},
     'sales': {'read','write'}, 'purchasing': {'read','write'}, 'viewer': {'read'},
 }
 
@@ -60,7 +62,7 @@ def normalize_module(module):
     return module
 
 def legacy_key(module, action):
-    old_action={'view':'read','create':'write','edit':'write','delete':'write','post':'post'}[action]
+    old_action={'view':'read','create':'write','edit':'write','delete':'write'}[action]
     if module.startswith('masters/'):return 'masters',old_action
     if module.startswith('documents/'):return 'documents',old_action
     if module=='transactions':return 'documents','read'
