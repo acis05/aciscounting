@@ -131,3 +131,9 @@ Registrasi, halaman master, form transaksi, posting pembelian + PPN, posting pen
 - Laba (Rugi) tahun ini dihitung sejak 1 Januari tahun Per Tanggal; akumulasi tahun sebelumnya disajikan sebagai Laba Ditahan (reklasifikasi pada laporan, bukan jurnal tutup buku). Akun COA 3100 Laba Ditahan disediakan.
 - Tombol ekspor PDF/Excel selalu terlihat; untuk FREE dinonaktifkan (PRO). Backend tetap memblokir ekspor FREE.
 - PENTING: reklasifikasi laba ditahan pada Neraca bersifat virtual, belum jurnal penutupan tahunan. Lakukan review akuntansi sebelum produksi.
+
+## Update v2.4
+Lihat [README_UPDATE_v2.4.md](README_UPDATE_v2.4.md) untuk daftar perubahan, kompatibilitas dokumen lama, panduan multi-gudang/impor dan pengujian sebelum deploy.
+
+## Update v2.5
+Lihat [README_UPDATE_v2.5.md](README_UPDATE_v2.5.md) untuk panduan Informasi Paket & Versi, matriks hak akses per modul, migrasi izin lama, dan pengujian sebelum deployment.

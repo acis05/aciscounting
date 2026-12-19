@@ -9,6 +9,9 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 from sqlalchemy import create_engine, Column, Integer, String, ForeignKey, DateTime, Numeric, Text, Boolean, UniqueConstraint, func, or_
 from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy.exc import IntegrityError
+from app.validation import COA_LABELS, iso_date, numeric, line_warehouse
+from app.permissions import APP_VERSION, ROLES, MODULES, ACTIONS, doc_module, is_allowed, role_matrix, matrix_from_form, subscription_info, business_today
 from argon2 import PasswordHasher
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment
@@ -21,8 +24,17 @@ from app.financial_reports import report_model, export_xlsx, export_pdf
 D=Decimal
 ZERO=D('0.00')
 def dec(v):
-    try: return D(str(v or 0)).quantize(D('.01'),rounding=ROUND_HALF_UP)
-    except: raise HTTPException(400,'Angka tidak valid')
+    try: return numeric(v)
+    except ValueError as exc: raise HTTPException(400,str(exc))
+def transaction_date(value):
+    try: return iso_date(value)
+    except (ValueError, TypeError): raise HTTPException(400,'Tanggal tidak valid. Gunakan DD/MM/YYYY atau YYYY-MM-DD.')
+def form_id(value):
+    try: return int(value or 0)
+    except (TypeError,ValueError): raise HTTPException(400,'Pilihan data tidak valid')
+def quantity_value(value):
+    try: return numeric(value,4)
+    except ValueError as exc: raise HTTPException(400,str(exc))
 def cash(v): return 'Rp '+f'{dec(v):,.2f}'.replace(',','_').replace('.',',').replace('_','.')
 DB=os.getenv('DATABASE_URL','sqlite:///./accounting.db').replace('postgres://','postgresql://',1)
 engine=create_engine(DB,pool_pre_ping=True,connect_args={'check_same_thread':False} if DB.startswith('sqlite') else {})
@@ -63,7 +75,7 @@ with engine.begin() as connection:
    connection.execute(sqltext(f'ALTER TABLE {table} ADD COLUMN {col} {sql}'))
  if 'print_templates' in inspect(connection).get_table_names() and 'settings' not in {c['name'] for c in inspect(connection).get_columns('print_templates')}:
   connection.execute(sqltext("ALTER TABLE print_templates ADD COLUMN settings TEXT DEFAULT '{}'"))
-app=FastAPI(title='aciscounting.id',version='2.3.0')
+app=FastAPI(title='aciscounting.id',version=APP_VERSION)
 app.add_middleware(SessionMiddleware,secret_key=os.getenv('SECRET_KEY','DEV_ONLY_CHANGE_THIS_SECRET'),https_only=os.getenv('COOKIE_SECURE','false').lower()=='true',same_site='lax')
 ROOT=os.path.dirname(__file__);tplfilter=lambda v: json.loads(v or '{}');app.mount('/static',StaticFiles(directory=ROOT+'/static'),name='static');tpl=Jinja2Templates(directory=ROOT+'/templates');tpl.env.filters['from_json']=tplfilter
 @app.exception_handler(HTTPException)
@@ -74,10 +86,26 @@ async def friendly_error(req:Request,exc:HTTPException):
  back=escape(req.headers.get('referer','/'),quote=True)
  return HTMLResponse(f'''<!doctype html><html lang="id"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Informasi Transaksi</title><style>body{{font-family:system-ui;background:#f2f8f4;color:#18392d;padding:30px}}.box{{background:white;border-radius:16px;padding:28px;max-width:540px;margin:9vh auto;box-shadow:0 12px 35px #1232}}a{{display:inline-block;padding:12px 18px;background:#0c8052;color:white;border-radius:9px;text-decoration:none}}</style><div class="box"><h2>Transaksi belum dapat diproses</h2><p>{message}</p><p>Periksa data atau pengaturan COA, lalu coba kembali.</p><a href="{back}">Kembali ke aplikasi</a></div></html>''',status_code=exc.status_code)
 
+@app.exception_handler(IntegrityError)
+async def integrity_error(req:Request,exc:IntegrityError):
+ # The database remains the final guard against simultaneous duplicate writes.
+ detail=str(exc.orig).lower()
+ if 'unique' in detail and ('documents' in detail or 'document' in detail):
+  msg='Nomor dokumen sudah digunakan. Gunakan nomor lain.'
+ elif 'unique' in detail:
+  msg='Data dengan kode atau nomor tersebut sudah tersedia.'
+ else:
+  msg='Data tidak dapat disimpan karena masih terkait dengan data lain atau tidak memenuhi aturan database.'
+ return await friendly_error(req,HTTPException(409,msg))
+
 @app.get('/health')
 def health():return {'status':'ok'}
 def db():
- with Session() as s:yield s
+ with Session() as s:
+  try:yield s
+  except Exception:
+   s.rollback()
+   raise
 def user(req,s):
  uid=req.session.get('uid');u=s.get(User,uid) if uid else None
  if not u:raise HTTPException(401,'Silakan login terlebih dahulu')
@@ -89,7 +117,7 @@ FREE_LIMITS={'item':20,'customer':30,'supplier':30,'warehouse':1}
 FREE_MONTHLY={'sale':20,'purchase':20,'cash_in':60,'cash_out':60,'bank_in':60,'bank_out':60,'journal':30}
 def is_pro(s,cid):
  c=s.get(Company,cid)
- return bool(c and c.plan=='pro' and c.pro_until and c.pro_until>=date.today().isoformat())
+ return bool(c and subscription_info(c.plan,c.pro_until)['plan']=='PRO')
 def enforce_master_limit(s,cid,kind,additional=1):
  if is_pro(s,cid):
   if kind=='item' and (s.query(func.count(Master.id)).filter_by(company_id=cid,kind=kind).scalar() or 0)+additional>2000:raise HTTPException(403,'Batas PRO 2000 barang/jasa')
@@ -101,7 +129,9 @@ def enforce_master_limit(s,cid,kind,additional=1):
 def enforce_document_limit(s,cid,kind,date_value,exclude_id=None):
  if is_pro(s,cid):
   if kind in ('sale','purchase'):
-   count=s.query(func.count(Document.id)).filter(Document.company_id==cid,Document.kind.in_(('sale','purchase')),Document.date>=date_value[:7]+'-01',Document.date<=date_value[:7]+'-31').scalar() or 0
+   q=s.query(func.count(Document.id)).filter(Document.company_id==cid,Document.kind.in_(('sale','purchase')),Document.date>=date_value[:7]+'-01',Document.date<=date_value[:7]+'-31')
+   if exclude_id:q=q.filter(Document.id!=exclude_id)
+   count=q.scalar() or 0
    if count>=1000:raise HTTPException(403,'Batas PRO 1000 faktur/bulan')
   return
  # Cash/bank quota is shared across all four cash/bank document types.
@@ -138,18 +168,17 @@ def owned(s,cls,id,cid):
 def role_of(s,u):
  r=s.query(MemberRole).filter_by(user_id=u.id,company_id=u.company_id).first()
  return r.role if r else 'owner'
-MODULES={'masters':'Master Data','documents':'Transaksi','reports':'Laporan','print':'Desain Cetakan','audit':'Audit Trail','access':'Hak Akses','settings':'Pengaturan'}
-ACTIONS={'read':'Lihat','write':'Tambah / Edit / Hapus Draft','post':'Posting','manage':'Kelola'}
-def authorize(s,u,action,module=None):
+def role_permissions(s,u):
  role=role_of(s,u)
- rules={'owner':{'read','write','post','manage'},'admin':{'read','write','post'},'accounting':{'read','write','post'},'sales':{'read','write'},'purchasing':{'read','write'},'viewer':{'read'}}
- if role=='owner':return
- if module:
-  override=s.query(RoleRule).filter_by(company_id=u.company_id,role=role,module=module,action=action).first()
-  if override is not None:
-   if not override.allowed:raise HTTPException(403,'Akses modul ini tidak diizinkan')
-   return
- if action not in rules.get(role,{'read'}):raise HTTPException(403,'Hak akses tidak cukup untuk tindakan ini')
+ stored={(r.module,r.action):r.allowed for r in s.query(RoleRule).filter_by(company_id=u.company_id,role=role).all()} if role!='owner' else {}
+ return role,stored
+def authorize(s,u,action,module):
+ role,stored=role_permissions(s,u)
+ if not is_allowed(role,stored,module,action):
+  label=MODULES.get(module,('',module,()))[1]
+  raise HTTPException(403,f'Hak akses {ACTIONS.get(action,action)} pada {label} tidak diizinkan')
+def owner_required(s,u):
+ if role_of(s,u)!='owner':raise HTTPException(403,'Hanya Owner yang dapat mengelola pengguna dan hak akses')
 def audit(s,u,action,entity,entity_id,detail=''):
  s.add(Activity(company_id=u.company_id,user_id=u.id,action=action,entity=entity,entity_id=entity_id,detail=str(detail)[:3000]))
 def usage(s,u,action):
@@ -159,9 +188,14 @@ def page(req,s,title,**ctx):
  try:u=user(req,s)
  except HTTPException:u=None
  c=s.get(Company,u.company_id) if u else None
+ role,stored=role_permissions(s,u) if u else ('',{})
+ can=lambda module,action='view':is_allowed(role,stored,module,action) if u else False
+ sub=subscription_info(c.plan,c.pro_until) if c else subscription_info('free','')
  if u and req.url.path.startswith('/reports/'):
   usage(s,u,'report');s.commit()
- return tpl.TemplateResponse('app.html',{'request':req,'title':title,'user':u,'company':c,'cash':cash,'today':date.today().isoformat(),'plan_label':('PRO' if u and is_pro(s,u.company_id) else 'FREE'),'pro_until':(c.pro_until if c else ''),**ctx})
+ return tpl.TemplateResponse('app.html',{'request':req,'title':title,'user':u,'company':c,'cash':cash,'coa_labels':COA_LABELS,
+  'today':business_today().isoformat(),'plan_label':sub['plan'],'pro_until':(c.pro_until if c else ''),'subscription':sub,
+  'app_version':APP_VERSION,'can':can,'current_role':role,'doc_module':doc_module,**ctx})
 ACCOUNTS=[('1000','Kas','cash'),('1010','Bank','bank'),('1100','Piutang Usaha','receivable'),('1200','Persediaan','asset'),('1500','Aset Tetap','asset'),('1590','Akumulasi Penyusutan','contra_asset'),('2000','Hutang Usaha','payable'),('3000','Modal','equity'),('3090','Opening Balance Equity','equity'),('3100','Laba Ditahan','equity'),('4000','Penjualan','income'),('4010','Retur Penjualan','contra_income'),('5000','HPP','cogs'),('6000','Beban Operasional','expense'),('6100','Beban Penyusutan','expense'),('1201','Selisih Persediaan','expense'),('1150','PPN Masukan','asset'),('2100','PPN Keluaran','liability')]
 def seed(s,cid):
  for code,name,typ in ACCOUNTS:s.add(Master(company_id=cid,kind='coa',code=code,name=name,extra=json.dumps({'type':typ,'system_code':code})))
@@ -210,7 +244,8 @@ def item_accounts(s,cid,item):
 def lines(s,doc,entries):
  debit=sum((dec(x[1]) for x in entries),ZERO);credit=sum((dec(x[2]) for x in entries),ZERO)
  if debit!=credit:raise HTTPException(400,f'Jurnal tidak seimbang: {debit} / {credit}')
- for code,dr,cr in entries:
+ journal_entries=json.loads(doc.payload or '{}').get('entries',[]) if doc.kind=='journal' else []
+ for idx,(code,dr,cr) in enumerate(entries):
   if dec(dr)<0 or dec(cr)<0:raise HTTPException(400,'Jurnal negatif tidak diperbolehkan')
   if dec(dr) or dec(cr):
    j=Journal(company_id=doc.company_id,doc_id=doc.id,date=doc.date,account_id=coa(s,doc.company_id,code),debit=dec(dr),credit=dec(cr),memo=doc.memo);s.add(j);s.flush()
@@ -218,8 +253,7 @@ def lines(s,doc,entries):
    if typ in ('receivable','payable'):
     party=doc.party_id
     if doc.kind=='journal':
-     for ent in json.loads(doc.payload or '{}').get('entries',[]):
-      if ent.get('account')==code and dec(ent.get('debit',0))==dec(dr) and dec(ent.get('credit',0))==dec(cr):party=int(ent.get('party_id') or 0);break
+     party=int(journal_entries[idx].get('party_id') or 0)
     if party:s.add(JournalParty(journal_id=j.id,company_id=doc.company_id,party_id=party))
 def balances(s,cid,item,warehouse=None):
  q=s.query(Stock).filter_by(company_id=cid,item_id=item)
@@ -272,7 +306,7 @@ def post(s,doc):
    expected='sale' if k=='sale_receipt' else 'purchase'
    if invoice.kind!=expected or invoice.status!='posted' or invoice.party_id!=doc.party_id:raise HTTPException(400,'Faktur tidak sesuai pelanggan/pemasok atau belum posting')
    invoice_control=json.loads(invoice.payload or '{}').get('control_account') or ('1100' if k=='sale_receipt' else '2000')
-   if p.get('control_account')!=invoice_control:raise HTTPException(400,'Akun Piutang/Hutang harus sama dengan akun pada faktur')
+   if account_for(s,doc.company_id,p.get('control_account') or invoice_control).id!=account_for(s,doc.company_id,invoice_control).id:raise HTTPException(400,'Akun Piutang/Hutang harus sama dengan akun pada faktur')
    if doc.date<invoice.date:raise HTTPException(400,'Tanggal pembayaran tidak boleh sebelum tanggal faktur')
    if amount>invoice_outstanding(s,doc.company_id,invoice):raise HTTPException(400,'Nominal melebihi sisa tagihan faktur')
 
@@ -296,7 +330,10 @@ def post(s,doc):
   items=p.get('items',[])
   if not isinstance(items,list) or not items:raise HTTPException(400,'Tambahkan minimal satu baris barang atau jasa')
   subtotal=ZERO;tax=ZERO;cost_total=ZERO;inventory_lines={};cogs_lines={};income_lines={};expense_lines={}
-  if len({str(z.get('item_id')) for z in items})!=len(items):raise HTTPException(400,'Barang yang sama cukup satu baris')
+  def item_key(line, default_wh):
+   item=master(s,doc.company_id,'item',int(line.get('item_id') or 0))
+   return (item.id,line_warehouse(line,default_wh) if json.loads(item.extra or '{}').get('type','goods')=='goods' else 0)
+  if len({item_key(z,wh) for z in items})!=len(items):raise HTTPException(400,'Barang yang sama pada gudang yang sama cukup satu baris')
   original=None
   if k in ('sale_return','purchase_return'):
    source_id=int(p.get('source_id') or 0)
@@ -304,7 +341,7 @@ def post(s,doc):
    if original.kind!=('sale' if k=='sale_return' else 'purchase') or original.status!='posted':raise HTTPException(400,'Pilih faktur asal yang sudah diposting')
    if doc.party_id!=original.party_id:raise HTTPException(400,'Pelanggan/pemasok harus sama dengan faktur asal')
    if doc.date<original.date:raise HTTPException(400,'Tanggal retur tidak boleh sebelum faktur')
-   source_lines={str(z.get('item_id')):z for z in json.loads(original.payload).get('items',[])}
+   source_lines={item_key(z,original.warehouse_id):z for z in json.loads(original.payload).get('items',[])}
   invoice_discount=dec(p.get('invoice_discount',0)) if k in ('sale','purchase') else ZERO
   eligible=sum((dec(D(str(z.get('qty') or 0))*dec(z.get('price',0)))-dec(z.get('discount',0)) for z in items),ZERO)
   if invoice_discount<0 or invoice_discount>eligible:raise HTTPException(400,'Diskon faktur melebihi nilai bersih barang/jasa')
@@ -324,15 +361,18 @@ def post(s,doc):
    item_type,accounts=item_accounts(s,doc.company_id,x)
    if item_type not in ('goods','service'):raise HTTPException(400,'Tipe barang/jasa tidak valid')
    if original:
-    sl=source_lines.get(str(iid))
+    sl=source_lines.get(item_key(line,wh))
     if not sl:raise HTTPException(400,'Barang retur tidak ditemukan pada faktur asal')
-    returned=ZERO
+    returned=ZERO;returned_total=ZERO
     other=s.query(Document).filter_by(company_id=doc.company_id,kind=k,status='posted').all()
     for r in other:
      rp=json.loads(r.payload)
      if int(rp.get('source_id') or 0)==original.id:
-      returned+=sum((D(str(z.get('qty') or 0)) for z in rp.get('items',[]) if int(z.get('item_id') or 0)==iid),D(0))
-    if quantity+returned>D(str(sl.get('qty') or 0)):raise HTTPException(400,'Jumlah retur melebihi faktur asal')
+      returned+=sum((D(str(z.get('qty') or 0)) for z in rp.get('items',[]) if item_key(z,r.warehouse_id)==item_key(line,wh)),D(0))
+      returned_total+=sum((D(str(z.get('qty') or 0)) for z in rp.get('items',[]) if int(z.get('item_id') or 0)==iid),D(0))
+    original_total=sum((D(str(z.get('qty') or 0)) for z in source_lines.values() if int(z.get('item_id') or 0)==iid),D(0))
+    requested_total=sum((D(str(z.get('qty') or 0)) for z in items if int(z.get('item_id') or 0)==iid),D(0))
+    if quantity+returned>D(str(sl.get('qty') or 0)) or requested_total+returned_total>original_total:raise HTTPException(400,'Jumlah retur melebihi faktur asal')
     expected_discount=dec(dec(sl.get('discount',0))*quantity/D(str(sl.get('qty'))))
     if price!=dec(sl.get('price')) or rate!=dec(sl.get('tax_rate',0)) or discount!=expected_discount:raise HTTPException(400,'Harga dan PPN retur harus sama dengan faktur asal')
     return_invoice_discount=dec(dec(sl.get('posted_invoice_discount',0))*quantity/D(str(sl.get('qty'))))
@@ -344,21 +384,24 @@ def post(s,doc):
    elif item_type=='service':
     code=accounts['expense_account'];expense_lines[code]=expense_lines.get(code,ZERO)+base
    if item_type=='goods':
-    if not wh:raise HTTPException(400,'Pilih gudang untuk barang persediaan')
+    row_wh=line_warehouse(line,wh)
+    if not row_wh:raise HTTPException(400,'Pilih gudang untuk barang persediaan')
+    master(s,doc.company_id,'warehouse',row_wh)
+    line['warehouse_id']=row_wh
     if k=='purchase':
-     move(s,doc,iid,wh,quantity,base)
+     move(s,doc,iid,row_wh,quantity,base)
      code=accounts['inventory_account'];inventory_lines[code]=inventory_lines.get(code,ZERO)+base
     elif k=='sale':
-     value=stockout(s,doc,iid,wh,quantity);cost_total+=value
+     value=stockout(s,doc,iid,row_wh,quantity);cost_total+=value
      for bucket,code in ((cogs_lines,accounts['cogs_account']),(inventory_lines,accounts['inventory_account'])):bucket[code]=bucket.get(code,ZERO)+value
      line['posted_cost']=str(value)
     elif k=='sale_return':
      original_cost=dec(sl.get('posted_cost',0));original_qty=D(str(sl.get('qty')))
      value=dec(original_cost*quantity/original_qty)
-     move(s,doc,iid,wh,quantity,value);cost_total+=value
+     move(s,doc,iid,row_wh,quantity,value);cost_total+=value
      for bucket,code in ((cogs_lines,accounts['cogs_account']),(inventory_lines,accounts['inventory_account'])):bucket[code]=bucket.get(code,ZERO)+value
     elif k=='purchase_return':
-     value=stockout(s,doc,iid,wh,quantity);cost_total+=value
+     value=stockout(s,doc,iid,row_wh,quantity);cost_total+=value
      code=accounts['inventory_account'];inventory_lines[code]=inventory_lines.get(code,ZERO)+value
   amount=subtotal+tax
   cash_payment=bool(p.get('pay_cash')) and k in ('sale','purchase')
@@ -396,6 +439,7 @@ def post(s,doc):
    cost=stockout(s,doc,item,wh,-qty);E=[(adjustment.code,cost,0),(inventory,0,cost)]
  elif k=='journal':
   E=[(x['account'],dec(x.get('debit',0)),dec(x.get('credit',0))) for x in p.get('entries',[])]
+  if not any(dr or cr for _,dr,cr in E):raise HTTPException(400,'Jurnal kosong')
  elif k=='depreciation':
   E=[('6100',amount,0),('1590',0,amount)]
  else:raise HTTPException(400,'Tipe dokumen tidak dikenali')
@@ -416,7 +460,8 @@ MASTER_KINDS={'coa':'COA','customer':'Pelanggan','supplier':'Pemasok','item':'Ba
 def home(req:Request,s=Depends(db)):
  try:u=user(req,s)
  except HTTPException:return go('/login')
- authorize(s,u,'read','reports')
+ role,stored=role_permissions(s,u)
+ if not is_allowed(role,stored,'dashboard'):return go('/settings/plan')
  cid=u.company_id;today=date.today();month=today.strftime('%Y-%m')
  docs=s.query(Document).filter_by(company_id=cid,status='posted').order_by(Document.date.desc(),Document.id.desc()).all()
  accounts={x.id:x for x in s.query(Master).filter_by(company_id=cid,kind='coa')}
@@ -470,8 +515,15 @@ def home(req:Request,s=Depends(db)):
   day=(start+timedelta(days=n)).isoformat()
   cash_flow_days.append({'date':day,'label':day[5:],'incoming':float(sum((dec(json.loads(d.payload or '{}').get('amount',0)) for d in docs if d.date==day and d.kind in ('cash_in','bank_in')),ZERO)),'outgoing':float(sum((dec(json.loads(d.payload or '{}').get('amount',0)) for d in docs if d.date==day and d.kind in ('cash_out','bank_out')),ZERO))})
  health,slow_stock=dashboard_insights(s,cid,today,docs,journals,accounts)
+ visible_docs=[d for d in docs if is_allowed(role,stored,doc_module(d.kind)) or (role=='owner' and d.kind=='opening')]
+ for k in ('sale','purchase'):
+  if not is_allowed(role,stored,doc_module(k)):due[k]=[]
+ if not is_allowed(role,stored,'reports/stock'):slow_stock=[]
+ for check in health:
+  if check['url']=='/reports/cashbank':check['url']='/reports/bank'
+ health=[check for check in health if is_allowed(role,stored,check['url'].lstrip('/') if check['url']!='/#slow-stock' else 'reports/stock')]
  months=[{'label':f'{m:02d}','sales':float(sum((net(j) for j in journals if typ(j) in ('income','contra_income') and j.date and j.date[:7]==f'{today.year}-{m:02d}'),ZERO))} for m in range(1,13)]
- return page(req,s,'Dashboard',sales=sales,profit=sales-expenses,receivables=receivables,payables=payables,docs=docs[:8],doc_kinds=KINDS,months=months,cash_flow_days=cash_flow_days,top_expenses=top_expenses,profit_month={'income':current_sales,'expenses':current_expenses,'profit':current_sales-current_expenses},overdue_receivables=due['sale'],overdue_payables=due['purchase'],health=health,slow_stock=slow_stock)
+ return page(req,s,'Dashboard',sales=sales,profit=sales-expenses,receivables=receivables,payables=payables,docs=visible_docs[:8],doc_kinds=KINDS,months=months,cash_flow_days=cash_flow_days,top_expenses=top_expenses,profit_month={'income':current_sales,'expenses':current_expenses,'profit':current_sales-current_expenses},overdue_receivables=due['sale'],overdue_payables=due['purchase'],health=health,slow_stock=slow_stock)
 def dashboard_insights(s,cid,today,docs,journals,accounts):
  # Read-only checks: never alter ledger or inventory.
  draft_count=s.query(Document).filter_by(company_id=cid,status='draft').count()
@@ -514,7 +566,7 @@ def dashboard_insights(s,cid,today,docs,journals,accounts):
 
 IMPORT_KINDS={'coa':'COA','customer':'Pelanggan','supplier':'Pemasok','item':'Barang & Jasa'}
 IMPORT_HEADERS={'coa':['kode','nama','tipe_akun'], 'customer':['kode','nama','telepon'], 'supplier':['kode','nama','telepon'], 'item':['kode','nama','jenis','akun_persediaan','akun_beban','akun_hpp','akun_pendapatan','harga_jual','satuan']}
-COA_TYPES={'cash','bank','receivable','payable','asset','contra_asset','liability','equity','income','contra_income','cogs','expense'}
+COA_TYPES=set(COA_LABELS)
 
 def import_template_bytes(kind):
  wb=Workbook();ws=wb.active;ws.title='Data '+kind
@@ -523,11 +575,15 @@ def import_template_bytes(kind):
  for cell in ws[1]:cell.font=Font(bold=True,color='FFFFFF');cell.fill=PatternFill('solid',fgColor='176A47');cell.alignment=Alignment(wrap_text=True)
  for col in ws.columns:ws.column_dimensions[col[0].column_letter].width=max(18,min(32,max(len(str(c.value or '')) for c in col)+4))
  info=wb.create_sheet('Petunjuk');info.append(['Petunjuk impor master']);info.append(['Hapus baris contoh sebelum impor data nyata.']);info.append(['Kode wajib unik per perusahaan dan jenis master.']);info.append(['Baris kosong diabaikan; jika ada kesalahan, tidak ada data yang disimpan.']);info.append(['Jenis barang: goods atau service. Tipe akun mengikuti pilihan COA.']);info.append(['Kolom akun barang/jasa opsional, gunakan kode COA yang sudah terdaftar.']);info.column_dimensions['A'].width=105
+ if kind=='coa':
+  info.append(['Tipe akun (isi kode persis seperti berikut):'])
+  for code,label in COA_LABELS.items():info.append([code,label])
+  info.column_dimensions['B'].width=48
  out=io.BytesIO();wb.save(out);return out.getvalue()
 
 @app.get('/masters/{kind}/template.xlsx')
 def master_import_template(req:Request,kind:str,s=Depends(db)):
- u=user(req,s);authorize(s,u,'read','masters')
+ u=user(req,s);authorize(s,u,'view','masters/'+kind)
  if kind not in IMPORT_KINDS:raise HTTPException(404)
  if not is_pro(s,u.company_id):raise HTTPException(403,'Template dan impor Excel hanya tersedia di PRO')
  return Response(import_template_bytes(kind),media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':f'attachment; filename="template_{kind}.xlsx"'})
@@ -535,7 +591,8 @@ def master_import_template(req:Request,kind:str,s=Depends(db)):
 @app.post('/masters/{kind}/import')
 async def master_import(req:Request,kind:str,file:UploadFile=File(...),s=Depends(db)):
  u=user(req,s)
- if not is_pro(s,u.company_id):raise HTTPException(403,'Impor Excel hanya tersedia di PRO');authorize(s,u,'write','masters')
+ if not is_pro(s,u.company_id):raise HTTPException(403,'Impor Excel hanya tersedia di PRO')
+ authorize(s,u,'create','masters/'+kind)
  if kind not in IMPORT_KINDS:raise HTTPException(404)
  raw=await file.read(2_000_001)
  if len(raw)>2_000_000:raise HTTPException(400,'Ukuran Excel maksimal 2 MB')
@@ -619,7 +676,7 @@ COA_PRESETS={
 
 @app.post('/masters/coa/preset')
 async def apply_coa_preset(req:Request,s=Depends(db)):
- u=user(req,s);authorize(s,u,'write','masters')
+ u=user(req,s);authorize(s,u,'create','masters/coa')
  form=await req.form();key=str(form.get('preset',''))
  if key not in COA_PRESETS:raise HTTPException(400,'Jenis usaha tidak valid')
  ensure_system_coas(s,u.company_id)
@@ -632,27 +689,90 @@ async def apply_coa_preset(req:Request,s=Depends(db)):
  return go('/masters/coa?preset_added='+str(added))
 
 IMPORT_DOCUMENT_HEADERS={'cash_in':['nomor','tanggal','nominal','akun_kas_bank','akun_lawan','keterangan'],'cash_out':['nomor','tanggal','nominal','akun_kas_bank','akun_lawan','keterangan'],'journal':['nomor','tanggal','akun','debit','kredit','keterangan']}
+INVOICE_IMPORT_FIELDS=['nomor','tanggal','kode_pihak','kode_barang','kode_gudang','qty','harga','diskon_baris','ppn','akun_piutang_hutang','jatuh_tempo','pembayaran','akun_kas_bank','diskon_faktur','keterangan']
+IMPORT_DOCUMENT_HEADERS.update({k:INVOICE_IMPORT_FIELDS+(['kode_salesman'] if k=='sale' else []) for k in ('sale','purchase')})
+
 def transaction_template(kind):
  wb=Workbook();ws=wb.active;ws.title='Data Transaksi';ws.append(IMPORT_DOCUMENT_HEADERS[kind])
  if kind=='journal':
   ws.append(['JU-001','2026-11-21','6000',100000,0,'Beban operasional']);ws.append(['JU-001','2026-11-21','1000',0,100000,'Beban operasional'])
+ elif kind in ('sale','purchase'):
+  example=['FPJ-001' if kind=='sale' else 'FPB-001','2026-11-21','C-001' if kind=='sale' else 'S-001','B-001','GD-01',2,100000,0,11,'1100' if kind=='sale' else '2000','2026-12-21','kredit','',0,'Contoh faktur']
+  if kind=='sale':example.append('')
+  ws.append(example)
+  second=example.copy();second[3]='B-002';second[4]='GD-02';ws.append(second)
  else:ws.append(['KB-001','2026-11-21',100000,'1000','4000' if kind=='cash_in' else '6000','Contoh transaksi'])
  ws.freeze_panes='A2'
  for c in ws[1]:c.font=Font(bold=True,color='FFFFFF');c.fill=PatternFill('solid',fgColor='176A47')
  for col in ws.columns:ws.column_dimensions[col[0].column_letter].width=23
- info=wb.create_sheet('Petunjuk');info.append(['HAPUS baris contoh sebelum impor data sendiri.']);info.append(['Simpan sebagai XLSX; maksimal 2 MB dan 1000 baris.']);info.append(['Nomor harus unik. Jurnal: nomor sama untuk beberapa baris debit/kredit, jumlah harus seimbang.']);info.append(['Semua dokumen hasil impor berstatus DRAFT dan harus diposting secara manual.']);info.append(['Tanggal: YYYY-MM-DD. Akun kas/bank wajib bertipe cash atau bank.']);info.append(['Akun piutang/hutang pada impor jurnal belum didukung karena membutuhkan relasi pelanggan/pemasok.']);info.column_dimensions['A'].width=115
+ info=wb.create_sheet('Petunjuk');info.append(['HAPUS baris contoh sebelum impor data sendiri.']);info.append(['Simpan sebagai XLSX; maksimal 2 MB dan 1000 baris.']);info.append(['Nomor harus unik. Jurnal: nomor sama untuk beberapa baris debit/kredit, jumlah harus seimbang.']);info.append(['Semua dokumen hasil impor berstatus DRAFT dan harus diposting secara manual.']);info.append(['Tanggal: DD/MM/YYYY atau YYYY-MM-DD. Akun kas/bank wajib bertipe cash atau bank.']);info.append(['Akun piutang/hutang pada impor jurnal belum didukung karena membutuhkan relasi pelanggan/pemasok.']);info.column_dimensions['A'].width=115
+ if kind in ('sale','purchase'):
+  for tip in [
+   'Satu nomor faktur boleh memiliki beberapa baris barang dan gudang. Ulangi kolom header faktur secara identik.',
+   'kode_pihak: kode pelanggan untuk penjualan, kode pemasok untuk pembelian.',
+   'kode_barang, kode_gudang, kode_pihak dan kode COA harus terdaftar pada master perusahaan.',
+   'Gudang wajib untuk barang stok, boleh kosong untuk jasa. Satu barang/gudang satu baris.',
+   'Isi qty > 0, harga dan diskon >= 0, PPN hanya 0, 11, 12 (bukan 0,11).',
+   'pembayaran: kredit atau tunai; tunai wajib akun_kas_bank. Diskon faktur diulang, bukan dijumlah antarbaris.',
+   'Jatuh tempo dan kode salesman (khusus penjualan) opsional. Tanggal DD/MM/YYYY atau YYYY-MM-DD.',
+   'Gunakan format teks untuk kode yang memiliki nol di depan. Impor batal seluruhnya apabila ada kesalahan.',
+   'Nomor faktur tidak boleh sudah digunakan di aplikasi. Cek stok dan posting draft setelah impor.']:
+   info.append([tip])
  b=io.BytesIO();wb.save(b);return b.getvalue()
+
+def invoice_import_docs(s,cid,kind,parsed):
+ grouped={}
+ def lookup(master_kind,code,required=True):
+  code=str(code or '').strip()
+  if not code and not required:return None
+  obj=s.query(Master).filter_by(company_id=cid,kind=master_kind,code=code).first()
+  if not obj:raise HTTPException(400,f'Kode {master_kind} {code or "(kosong)"} tidak ditemukan')
+  return obj
+ for idx,num,dt,v in parsed:
+  try:
+   party=lookup('customer' if kind=='sale' else 'supplier',v[2])
+   item=lookup('item',v[3]);goods=json.loads(item.extra or '{}').get('type','goods')=='goods'
+   warehouse=lookup('warehouse',v[4],goods)
+   qty=quantity_value(v[5]);price=dec(v[6]);discount=dec(v[7]);tax=dec(v[8])
+   if qty<=0 or price<0 or discount<0 or discount>dec(qty*price) or tax not in (ZERO,D('11'),D('12')):raise HTTPException(400,'Qty, harga, diskon atau PPN tidak valid')
+   control=account_for(s,cid,str(v[9] or ('1100' if kind=='sale' else '2000')).strip(),('receivable',) if kind=='sale' else ('payable',)).code
+   due=transaction_date(v[10]) if v[10] else ''
+   payment=str(v[11] or 'kredit').strip().lower()
+   if payment not in ('kredit','tunai'):raise HTTPException(400,'Pembayaran harus kredit atau tunai')
+   pay_cash=payment=='tunai'
+   bank=account_for(s,cid,str(v[12] or '').strip(),('cash','bank')).code if pay_cash else ''
+   inv_discount=dec(v[13]);memo=str(v[14] or '')[:1000]
+   if inv_discount<0:raise HTTPException(400,'Diskon faktur tidak boleh negatif')
+   salesman=lookup('salesman',v[15],False) if kind=='sale' else None
+   p={'control_account':control,'due_date':due,'pay_cash':pay_cash,'cash_bank_account':bank,'invoice_discount':str(inv_discount),'salesman_id':salesman.id if salesman else 0}
+   head=(dt,party.id,memo,p)
+   g=grouped.setdefault(num,{'head':head,'items':[],'keys':set(),'net':ZERO})
+   if g['head']!=head:raise HTTPException(400,'Kolom header berbeda dalam satu faktur')
+   wid=warehouse.id if warehouse else 0
+   key=(item.id,wid if goods else 0)
+   if key in g['keys']:raise HTTPException(400,'Barang yang sama pada gudang yang sama cukup satu baris')
+   g['keys'].add(key);g['net']+=dec(qty*price)-discount
+   g['items'].append({'item_id':item.id,'warehouse_id':wid,'qty':str(qty),'price':str(price),'discount':str(discount),'tax_rate':str(tax)})
+  except HTTPException as exc:raise HTTPException(exc.status_code,f'Baris {idx}: {exc.detail}') from exc
+ prepared=[]
+ for num,g in grouped.items():
+  unique_document_number(s,cid,num)
+  dt,party,memo,p=g['head']
+  if dec(p['invoice_discount'])>g['net']:raise HTTPException(400,f'Faktur {num}: diskon faktur melebihi subtotal')
+  p['items']=g['items']
+  prepared.append(Document(company_id=cid,kind=kind,number=num,date=dt,party_id=party,memo=memo,payload=json.dumps(p)))
+ return prepared
 
 @app.get('/documents/{kind}/template.xlsx')
 def document_excel_template(req:Request,kind:str,s=Depends(db)):
- u=user(req,s);authorize(s,u,'read','documents')
+ u=user(req,s);authorize(s,u,'view',doc_module(kind))
  if kind not in IMPORT_DOCUMENT_HEADERS:raise HTTPException(404)
  if not is_pro(s,u.company_id):raise HTTPException(403,'Impor Excel transaksi hanya tersedia pada PRO')
  return Response(transaction_template(kind),media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':f'attachment; filename="template_{kind}.xlsx"'})
 
 @app.post('/documents/{kind}/import')
 async def import_documents(req:Request,kind:str,file:UploadFile=File(...),s=Depends(db)):
- u=user(req,s);authorize(s,u,'write','documents')
+ u=user(req,s);authorize(s,u,'create',doc_module(kind))
  if kind not in IMPORT_DOCUMENT_HEADERS:raise HTTPException(404)
  if not is_pro(s,u.company_id):raise HTTPException(403,'Impor Excel transaksi hanya tersedia pada PRO')
  if not (file.filename or '').lower().endswith('.xlsx'):raise HTTPException(400,'Gunakan berkas XLSX')
@@ -668,17 +788,17 @@ async def import_documents(req:Request,kind:str,file:UploadFile=File(...),s=Depe
   if len(parsed)>=1000:raise HTTPException(400,'Maksimal 1000 baris')
   values=list(row[:len(IMPORT_DOCUMENT_HEADERS[kind])]);values+=['']*(len(IMPORT_DOCUMENT_HEADERS[kind])-len(values))
   number=str(values[0] or '').strip();dt=values[1]
-  if isinstance(dt,datetime):dt=dt.date().isoformat()
-  elif isinstance(dt,date):dt=dt.isoformat()
-  else:dt=str(dt or '').strip()
-  try:date.fromisoformat(dt)
-  except:raise HTTPException(400,f'Baris {index}: tanggal harus YYYY-MM-DD')
-  if not number or len(number)>60:raise HTTPException(400,f'Baris {index}: nomor tidak valid')
+  try:dt=iso_date(dt)
+  except ValueError:raise HTTPException(400,f'Baris {index}: tanggal harus DD/MM/YYYY atau YYYY-MM-DD')
+  if not number or len(number)>60 or number.upper().startswith('OPEN-'):raise HTTPException(400,f'Baris {index}: nomor tidak valid')
   parsed.append((index,number,dt,values))
+ wb.close()
  if not parsed:raise HTTPException(400,'Excel tidak berisi data')
  existing={v[0] for v in s.query(Document.number).filter_by(company_id=u.company_id).all()}
  prepared=[]
- if kind=='journal':
+ if kind in ('sale','purchase'):
+  prepared=invoice_import_docs(s,u.company_id,kind,parsed)
+ elif kind=='journal':
   grouped={}
   for idx,num,dt,v in parsed:
    account=str(v[2] or '').strip();a=account_for(s,u.company_id,account)
@@ -699,17 +819,19 @@ async def import_documents(req:Request,kind:str,file:UploadFile=File(...),s=Depe
    if num in existing or num in seen:raise HTTPException(400,f'Baris {idx}: nomor duplikat {num}')
    seen.add(num);amount=dec(v[2]);cash_code=str(v[3] or '').strip();other=str(v[4] or '').strip()
    if amount<=0:raise HTTPException(400,f'Baris {idx}: nominal harus positif')
-   account_for(s,u.company_id,cash_code,('cash','bank'));account_for(s,u.company_id,other)
-   if cash_code==other:raise HTTPException(400,f'Baris {idx}: akun kas/bank dan akun lawan sama')
+   account_for(s,u.company_id,cash_code,('cash','bank'));a=account_for(s,u.company_id,other)
+   if account_type(a) in ('cash','bank','receivable','payable'):raise HTTPException(400,f'Baris {idx}: akun lawan tidak sesuai')
    prepared.append(Document(company_id=u.company_id,kind=kind,number=num,date=dt,memo=str(v[5] or '')[:1000],payload=json.dumps({'amount':str(amount),'cash_bank_account':cash_code,'account':other})))
  # Apply FREE/PRO quota at posting/import time and never silently post accounting entries.
- for d in prepared:enforce_document_limit(s,u.company_id,d.kind,d.date)
- s.add_all(prepared);audit(s,u,'import','document',0,f'{kind}: {len(prepared)} draft');s.commit()
+ for d in prepared:
+  enforce_document_limit(s,u.company_id,d.kind,d.date)
+  s.add(d);s.flush()
+ audit(s,u,'import','document',0,f'{kind}: {len(prepared)} draft');s.commit()
  return go('/documents/'+kind+'?imported='+str(len(prepared)))
 
 @app.get('/masters/{kind}')
 def masters(req:Request,kind:str,s=Depends(db)):
- u=user(req,s);authorize(s,u,'read','masters')
+ u=user(req,s);authorize(s,u,'view','masters/'+kind)
  if kind not in MASTER_KINDS:raise HTTPException(404)
  if kind in ('coa','item'):ensure_system_coas(s,u.company_id);s.commit()
  items=s.query(Master).filter_by(company_id=u.company_id,kind=kind).order_by(Master.code).all()
@@ -739,7 +861,7 @@ def master_summaries(s,cid,kind,items):
 
 @app.get('/masters/{kind}/{mid}')
 def master_detail(req:Request,kind:str,mid:int,s=Depends(db)):
- u=user(req,s);authorize(s,u,'read','masters')
+ u=user(req,s);authorize(s,u,'view','masters/'+kind)
  if kind not in MASTER_KINDS:raise HTTPException(404)
  x=master(s,u.company_id,kind,mid)
  return page(req,s,'Detail '+MASTER_KINDS[kind],kind=kind,kind_label=MASTER_KINDS[kind],detail_master=x,accounts=s.query(Master).filter_by(company_id=u.company_id,kind='coa').order_by(Master.code).all(),opening_warehouses=s.query(Master).filter_by(company_id=u.company_id,kind='warehouse').all(),opening_values=opening_values(s,u.company_id,x),units=s.query(Master).filter_by(company_id=u.company_id,kind='unit').order_by(Master.name).all())
@@ -769,6 +891,7 @@ def opening_balance(s,u,x,amount,qty=ZERO,unit_cost=ZERO,warehouse_id=0):
  number=f'OPEN-{x.kind.upper()}-{x.id}'
  old=s.query(Document).filter_by(company_id=u.company_id,number=number).first()
  if old:
+  if old.kind!='opening':raise HTTPException(409,'Nomor saldo awal telah digunakan oleh transaksi lain')
   if x.kind=='item':
    later=s.query(Stock).filter(Stock.company_id==u.company_id,Stock.item_id==x.id,Stock.doc_id!=old.id).first()
    if later:raise HTTPException(400,'Stok barang sudah bergerak; saldo awal tidak dapat diubah')
@@ -837,7 +960,7 @@ async def master_extra(req,kind):
 async def master_add(req:Request,kind:str,code:str=Form(...),name:str=Form(...),extra:str=Form('{}'),s=Depends(db)):
  u=user(req,s)
  if kind not in MASTER_KINDS:raise HTTPException(404)
- authorize(s,u,'write','masters')
+ authorize(s,u,'create','masters/'+kind)
  req.state.db=s;req.state.company_id=u.company_id
  data=await master_extra(req,kind)
  if s.query(Master).filter_by(company_id=u.company_id,kind=kind,code=code.strip()).first():raise HTTPException(400,'Kode sudah dipakai')
@@ -849,7 +972,7 @@ async def master_add(req:Request,kind:str,code:str=Form(...),name:str=Form(...),
  audit(s,u,'create',kind,x.id,x.code);s.commit();return go('/masters/'+kind)
 @app.post('/masters/{kind}/{mid}/edit')
 async def master_edit(req:Request,kind:str,mid:int,code:str=Form(...),name:str=Form(...),extra:str=Form('{}'),s=Depends(db)):
- u=user(req,s);authorize(s,u,'write','masters');x=master(s,u.company_id,kind,mid)
+ u=user(req,s);authorize(s,u,'edit','masters/'+kind);x=master(s,u.company_id,kind,mid)
  req.state.db=s;req.state.company_id=u.company_id
  data=await master_extra(req,kind)
  if s.query(Master).filter(Master.company_id==u.company_id,Master.kind==kind,Master.code==code.strip(),Master.id!=mid).first():
@@ -868,7 +991,7 @@ async def master_edit(req:Request,kind:str,mid:int,code:str=Form(...),name:str=F
  audit(s,u,'edit',kind,x.id,x.code);s.commit();return go('/masters/'+kind)
 @app.post('/masters/{kind}/{mid}/delete')
 def master_delete(req:Request,kind:str,mid:int,s=Depends(db)):
- u=user(req,s);authorize(s,u,'write','masters');x=master(s,u.company_id,kind,mid)
+ u=user(req,s);authorize(s,u,'delete','masters/'+kind);x=master(s,u.company_id,kind,mid)
  if kind=='coa' and (system_code(x) in SYSTEM_CODES or s.query(Journal).filter_by(company_id=u.company_id,account_id=mid).first()):raise HTTPException(400,'Akun sistem atau akun terpakai tidak bisa dihapus')
  if kind=='warehouse' and s.query(Stock).filter_by(company_id=u.company_id,warehouse_id=mid).first():raise HTTPException(400,'Gudang sudah memiliki mutasi')
  if kind=='item' and s.query(Stock).filter_by(company_id=u.company_id,item_id=mid).first():raise HTTPException(400,'Barang sudah memiliki mutasi')
@@ -876,7 +999,7 @@ def master_delete(req:Request,kind:str,mid:int,s=Depends(db)):
  audit(s,u,'delete',kind,x.id,x.code);s.delete(x);s.commit();return go('/masters/'+kind)
 @app.get('/subledger')
 def subledger(req:Request,account_id:int=0,party_id:int=0,s=Depends(db)):
- u=user(req,s)
+ u=user(req,s);authorize(s,u,'view','subledger')
  accounts=[a for a in s.query(Master).filter_by(company_id=u.company_id,kind='coa').all() if account_type(a) in ('receivable','payable')]
  parties=s.query(Master).filter(Master.company_id==u.company_id,Master.kind.in_(['customer','supplier'])).order_by(Master.name).all()
  rows=[];balance=ZERO
@@ -891,36 +1014,42 @@ def subledger(req:Request,account_id:int=0,party_id:int=0,s=Depends(db)):
  docs={x.id:x.number for x in s.query(Document).filter_by(company_id=u.company_id).all()}
  names={x.id:x.name for x in parties}
  return page(req,s,'Buku Besar Pembantu',subledger_accounts=accounts,subledger_parties=parties,subledger_rows=rows,subledger_names=names,subledger_docs=docs,selected_account=account_id,selected_party=party_id)
+@app.get('/settings/plan')
+def plan_page(req:Request,s=Depends(db)):
+ u=user(req,s);authorize(s,u,'view','settings/plan')
+ return page(req,s,'Informasi Paket & Versi',plan_info=True)
+
 @app.get('/settings/upgrade')
 def upgrade_page(req:Request,s=Depends(db)):
- u=user(req,s)
+ u=user(req,s);authorize(s,u,'view','settings/upgrade')
  return page(req,s,'Upgrade ke PRO',upgrade_info=True)
 
 @app.get('/settings/cutoff')
 def cutoff_settings(req:Request,s=Depends(db)):
- u=user(req,s);authorize(s,u,'manage','settings')
- return page(req,s,'Tanggal Mulai Pakai',cutoff_settings=True)
+ u=user(req,s);authorize(s,u,'view','settings/cutoff')
+ return page(req,s,'Tanggal Mulai Pakai',cutoff_settings=True,cutoff_saved=req.session.pop('cutoff_saved',False))
 @app.post('/settings/cutoff')
 async def save_cutoff(req:Request,s=Depends(db)):
- u=user(req,s);authorize(s,u,'manage','settings');f=await req.form()
- value=str(f.get('cutoff_date') or '')
- try:date.fromisoformat(value)
- except ValueError:raise HTTPException(400,'Tanggal mulai pakai tidak valid')
+ u=user(req,s);authorize(s,u,'edit','settings/cutoff');f=await req.form()
+ value=transaction_date(f.get('cutoff_date'))
  c=s.get(Company,u.company_id)
  if c.cutoff_date and c.cutoff_date!=value:
   if s.query(Document).filter_by(company_id=u.company_id,status='posted').first():raise HTTPException(400,'Tanggal mulai pakai tidak dapat diganti setelah ada transaksi posting atau saldo awal')
  if not c.cutoff_date and s.query(Document).filter(Document.company_id==u.company_id,Document.status=='posted',Document.date<value).first():raise HTTPException(400,'Ada transaksi posting sebelum tanggal tersebut; tanggal mulai pakai harus sebelum atau sama dengan tanggal transaksi tertua')
- c.cutoff_date=value;audit(s,u,'update','cutoff',c.id,value);s.commit();return go('/settings/cutoff')
+ c.cutoff_date=value;audit(s,u,'update','cutoff',c.id,value);s.commit();req.session['cutoff_saved']=True;return go('/settings/cutoff')
 
 @app.get('/print-design')
 def print_design(req:Request,s=Depends(db)):
  u=user(req,s)
- if not is_pro(s,u.company_id):raise HTTPException(403,'Desain cetakan khusus tersedia di PRO');authorize(s,u,'manage','print')
+ authorize(s,u,'view','print-design')
+ if not is_pro(s,u.company_id):raise HTTPException(403,'Desain cetakan khusus tersedia di PRO')
  templates={x.kind:x for x in s.query(PrintTemplate).filter_by(company_id=u.company_id).all()}
  return page(req,s,'Desain Cetakan',print_templates=templates)
 @app.post('/print-design')
 async def save_print_design(req:Request,s=Depends(db)):
- u=user(req,s);authorize(s,u,'manage','print');f=await req.form()
+ u=user(req,s);authorize(s,u,'edit','print-design')
+ if not is_pro(s,u.company_id):raise HTTPException(403,'Desain cetakan khusus tersedia di PRO')
+ f=await req.form()
  kind=str(f.get('kind') or 'invoice');paper=str(f.get('paper') or 'A4')
  if kind not in ('invoice','delivery') or paper not in ('A4','A5','Letter'):raise HTTPException(400,'Format tidak valid')
  x=s.query(PrintTemplate).filter_by(company_id=u.company_id,kind=kind).first()
@@ -937,7 +1066,8 @@ async def save_print_design(req:Request,s=Depends(db)):
  audit(s,u,'edit','print_template',0,kind);s.commit();return go('/print-design')
 @app.get('/print-design/preview/{kind}')
 def print_preview(req:Request,kind:str,s=Depends(db)):
- u=user(req,s);authorize(s,u,'manage','print')
+ u=user(req,s);authorize(s,u,'view','print-design')
+ if not is_pro(s,u.company_id):raise HTTPException(403,'Desain cetakan khusus tersedia di PRO')
  if kind not in ('invoice','delivery'):raise HTTPException(404)
  t=s.query(PrintTemplate).filter_by(company_id=u.company_id,kind=kind).first()
  cfg=json.loads(t.settings or '{}') if t else {}
@@ -961,19 +1091,22 @@ def print_preview(req:Request,kind:str,s=Depends(db)):
  return HTMLResponse(''.join(parts))
 @app.get('/audit-trail')
 def audit_trail(req:Request,s=Depends(db)):
- u=user(req,s);authorize(s,u,'manage','audit')
+ u=user(req,s);authorize(s,u,'view','audit-trail')
  records=s.query(Activity).filter_by(company_id=u.company_id).order_by(Activity.id.desc()).limit(500).all()
  people={x.id:x.name for x in s.query(User).filter_by(company_id=u.company_id).all()}
  return page(req,s,'Audit Trail',audit_records=records,audit_people=people)
 @app.get('/access')
-def access_page(req:Request,s=Depends(db)):
- u=user(req,s);authorize(s,u,'manage','access')
+def access_page(req:Request,role:str='admin',s=Depends(db)):
+ u=user(req,s);authorize(s,u,'view','access')
+ if role not in ROLES:raise HTTPException(400,'Role tidak valid')
  members=s.query(User).filter_by(company_id=u.company_id).all()
  roles={r.user_id:r.role for r in s.query(MemberRole).filter_by(company_id=u.company_id).all()}
- return page(req,s,'Hak Akses',members=members,member_roles=roles,role_modules=MODULES,role_actions=ACTIONS,role_rules={(r.role,r.module,r.action):r.allowed for r in s.query(RoleRule).filter_by(company_id=u.company_id).all()})
+ rules={(r.module,r.action):r.allowed for r in s.query(RoleRule).filter_by(company_id=u.company_id,role=role).all()}
+ return page(req,s,'Hak Akses',members=members,member_roles=roles,role_modules=MODULES,role_actions=ACTIONS,
+  role_rules=role_matrix(role,rules),role_labels=ROLES,selected_role=role,permissions_saved=req.session.pop('permissions_saved',False))
 @app.post('/access/add')
 def access_add(req:Request,name:str=Form(...),email:str=Form(...),password:str=Form(...),role:str=Form('viewer'),s=Depends(db)):
- u=user(req,s);authorize(s,u,'manage','access')
+ u=user(req,s);owner_required(s,u)
  if not is_pro(s,u.company_id):raise HTTPException(403,'Multi-user hanya tersedia di PRO')
  if s.query(func.count(User.id)).filter_by(company_id=u.company_id).scalar()>=3:raise HTTPException(403,'Batas PRO 3 pengguna')
  if role not in ('admin','accounting','sales','purchasing','viewer'):raise HTTPException(400,'Peran tidak valid')
@@ -983,19 +1116,20 @@ def access_add(req:Request,name:str=Form(...),email:str=Form(...),password:str=F
  usage(s,x,'register');s.add(MemberRole(company_id=u.company_id,user_id=x.id,role=role));audit(s,u,'create','user',x.id,email);s.commit();return go('/access')
 @app.post('/access/rules')
 async def access_rules(req:Request,s=Depends(db)):
- u=user(req,s);authorize(s,u,'manage','access');f=await req.form()
+ u=user(req,s);owner_required(s,u);f=await req.form()
  role=str(f.get('role') or '')
- if role not in ('admin','accounting','sales','purchasing','viewer'):raise HTTPException(400,'Role tidak valid')
- for module in MODULES:
-  for action in ACTIONS:
-   allowed=f'{module}_{action}' in f
-   rule=s.query(RoleRule).filter_by(company_id=u.company_id,role=role,module=module,action=action).first()
-   if not rule:rule=RoleRule(company_id=u.company_id,role=role,module=module,action=action);s.add(rule)
-   rule.allowed=allowed
- audit(s,u,'edit','role_rules',0,role);s.commit();return go('/access')
+ if role not in ROLES:raise HTTPException(400,'Role tidak valid')
+ if f.get('rules_version')!=APP_VERSION:raise HTTPException(400,'Form hak akses sudah berubah. Muat ulang halaman terlebih dahulu.')
+ existing={(r.module,r.action):r for r in s.query(RoleRule).filter_by(company_id=u.company_id,role=role).all()}
+ for (module,action),allowed in matrix_from_form(f).items():
+  rule=existing.get((module,action))
+  if not rule:rule=RoleRule(company_id=u.company_id,role=role,module=module,action=action);s.add(rule)
+  rule.allowed=allowed
+ audit(s,u,'edit','role_rules',0,role);s.commit();req.session['permissions_saved']=True
+ return go('/access?role='+role)
 @app.post('/access/{uid}/role')
 def access_role(req:Request,uid:int,role:str=Form(...),s=Depends(db)):
- u=user(req,s);authorize(s,u,'manage','access')
+ u=user(req,s);owner_required(s,u)
  if uid==u.id:raise HTTPException(400,'Tidak dapat mengubah peran sendiri')
  if role not in ('admin','accounting','sales','purchasing','viewer'):raise HTTPException(400,'Peran tidak valid')
  member=owned(s,User,uid,u.company_id);r=s.query(MemberRole).filter_by(user_id=uid,company_id=u.company_id).first()
@@ -1003,77 +1137,164 @@ def access_role(req:Request,uid:int,role:str=Form(...),s=Depends(db)):
  r.role=role;audit(s,u,'role_change','user',uid,role);s.commit();return go('/access')
 @app.get('/transactions')
 def transactions_overview(req:Request,s=Depends(db)):
- u=user(req,s)
- docs=s.query(Document).filter_by(company_id=u.company_id).order_by(Document.date.desc(),Document.id.desc()).limit(500).all()
- return page(req,s,'Semua Transaksi',transaction_overview=docs,transaction_names={k:v for k,v in KINDS.items() if k!='depreciation'})
+ u=user(req,s);authorize(s,u,'view','transactions')
+ role,stored=role_permissions(s,u)
+ visible={k:v for k,v in KINDS.items() if is_allowed(role,stored,doc_module(k))}
+ kinds=list(visible)
+ if role=='owner':kinds.append('opening')
+ docs=s.query(Document).filter(Document.company_id==u.company_id,Document.kind.in_(kinds)).order_by(Document.date.desc(),Document.id.desc()).limit(500).all()
+ return page(req,s,'Semua Transaksi',transaction_overview=docs,transaction_names=visible)
 
 @app.get('/documents/{kind}')
 def documents(req:Request,kind:str,view:str='',s=Depends(db)):
- u=user(req,s);authorize(s,u,'read','documents')
+ u=user(req,s);authorize(s,u,'view',doc_module(kind))
  if kind not in KINDS:raise HTTPException(404)
  if kind in ('transfer','adjust','sale_return','purchase_return') and not is_pro(s,u.company_id):raise HTTPException(403,'Menu ini hanya tersedia pada paket PRO. Buka Pengaturan → Upgrade ke PRO.')
  ensure_system_coas(s,u.company_id);s.commit()
  items=s.query(Document).filter(Document.company_id==u.company_id,Document.kind.in_(('cash_in','bank_in') if kind=='cash_in' else ('cash_out','bank_out') if kind=='cash_out' else (kind,))).order_by(Document.id.desc()).all()
- lists={k:s.query(Master).filter_by(company_id=u.company_id,kind=k).all() for k in ('customer','supplier','item','warehouse','coa','asset','salesman')}
+ role,stored=role_permissions(s,u)
+ writable=any(is_allowed(role,stored,doc_module(kind),action) for action in ('create','edit'))
+ details={d.id:json.loads(d.payload or '{}') for d in items}
+ # Only send lookup data needed by this module. A View-only role needs references
+ # attached to its visible documents, not every unused item, party or account.
+ needed={'coa'}
+ if kind in ('sale','sale_return','purchase','purchase_return','transfer','adjust'):needed.update(('item','warehouse'))
+ if kind.startswith('sale'):needed.add('customer')
+ if kind.startswith('purchase'):needed.add('supplier')
+ if kind=='sale':needed.add('salesman')
+ if kind=='journal':needed.update(('customer','supplier'))
+ lists={k:(s.query(Master).filter_by(company_id=u.company_id,kind=k).all() if k in needed else []) for k in ('customer','supplier','item','warehouse','coa','asset','salesman')}
+ invoice_ids=set()
+ if not writable:
+  ids=set()
+  codes=set()
+  for d in items:
+   p=details[d.id]
+   ids.update((d.party_id,d.warehouse_id,p.get('item_id'),p.get('to_warehouse'),p.get('salesman_id')))
+   for row in p.get('items',[]):ids.update((row.get('item_id'),row.get('warehouse_id')))
+   for row in p.get('entries',[]):
+    ids.add(row.get('party_id'));codes.add(row.get('account'))
+   for row in p.get('counter_lines',[]):codes.add(row.get('account'))
+   for field in ('control_account','cash_bank_account','bank','account','adjustment_account'):codes.add(p.get(field))
+   if d.kind in ('sale_receipt','purchase_payment') and p.get('invoice_id'):invoice_ids.add(int(p['invoice_id']))
+  # Legacy documents may omit default system accounts from the payload.
+  codes.update(('1100','2000','1000','1010','4000','6000','1201'))
+  for k in lists:
+   if k=='coa':lists[k]=[m for m in lists[k] if m.code in codes or system_code(m) in codes]
+   else:lists[k]=[m for m in lists[k] if m.id in ids or str(m.id) in ids]
  invoice_choices=[]
  if kind in ('sale_receipt','purchase_payment'):
   invoice_kind='sale' if kind=='sale_receipt' else 'purchase'
-  for inv in s.query(Document).filter_by(company_id=u.company_id,kind=invoice_kind,status='posted').order_by(Document.date.desc(),Document.id.desc()).all():
+  q=s.query(Document).filter_by(company_id=u.company_id,kind=invoice_kind,status='posted')
+  if not writable:q=q.filter(Document.id.in_(list(invoice_ids)))
+  for inv in q.order_by(Document.date.desc(),Document.id.desc()).all():
    balance=invoice_outstanding(s,u.company_id,inv)
-   if balance>0:invoice_choices.append({'id':inv.id,'party_id':inv.party_id,'number':inv.number,'remaining':float(balance),'control':json.loads(inv.payload or '{}').get('control_account') or ('1100' if kind=='sale_receipt' else '2000')})
- return page(req,s,KINDS[kind],kind=kind,items=items,lists=lists,invoice_choices=invoice_choices,kind_label=KINDS[kind],list_only=(view=='list'),invoice_sources=s.query(Document).filter_by(company_id=u.company_id,kind=('sale' if kind=='sale_return' else 'purchase'),status='posted').all() if kind in ('sale_return','purchase_return') else [],doc_details={d.id:json.loads(d.payload) for d in items},imported_count=req.query_params.get('imported',''))
+   if balance>0 or inv.id in invoice_ids:
+    code=json.loads(inv.payload or '{}').get('control_account') or ('1100' if kind=='sale_receipt' else '2000')
+    control=account_for(s,u.company_id,code).code
+    invoice_choices.append({'id':inv.id,'party_id':inv.party_id,'number':inv.number,'remaining':float(balance),'control':control})
+ return page(req,s,KINDS[kind],kind=kind,items=items,lists=lists,invoice_choices=invoice_choices,kind_label=KINDS[kind],list_only=(view=='list'),invoice_sources=s.query(Document).filter_by(company_id=u.company_id,kind=('sale' if kind=='sale_return' else 'purchase'),status='posted').all() if writable and kind in ('sale_return','purchase_return') else [],doc_details=details,imported_count=req.query_params.get('imported',''))
+def unique_document_number(s,cid,number,exclude_id=None):
+ number=str(number or '').strip()
+ if not number or len(number)>60:raise HTTPException(400,'Nomor dokumen wajib diisi, maksimal 60 karakter')
+ if number.upper().startswith('OPEN-'):raise HTTPException(400,'Awalan OPEN- khusus saldo awal sistem')
+ q=s.query(Document.id).filter_by(company_id=cid,number=number)
+ if exclude_id:q=q.filter(Document.id!=exclude_id)
+ if q.first():raise HTTPException(409,f'Nomor dokumen {number} sudah digunakan. Gunakan nomor lain.')
+ return number
+
 LINE_KINDS=('sale','purchase','sale_return','purchase_return')
-async def form_payload(req,s,cid,kind):
+async def form_payload(req,s,cid,kind,warehouse_id=0):
  form=await req.form()
  if kind in LINE_KINDS:
   ids=form.getlist('item_id[]');qtys=form.getlist('qty[]');prices=form.getlist('price[]');rates=form.getlist('tax_rate[]');discounts=form.getlist('discount[]') or ['0']*len(ids)
-  if not (len(ids)==len(qtys)==len(prices)==len(rates)==len(discounts)):raise HTTPException(400,'Tabel barang tidak lengkap')
+  warehouses=form.getlist('line_warehouse_id[]') or ['0']*len(ids)
+  if not (len(ids)==len(qtys)==len(prices)==len(rates)==len(discounts)==len(warehouses)):raise HTTPException(400,'Tabel barang tidak lengkap')
   rows=[]
-  for iid,qty,price,rate,discount in zip(ids,qtys,prices,rates,discounts):
-   if not iid:continue
-   master(s,cid,'item',int(iid))
-   rows.append({'item_id':int(iid),'qty':str(qty),'price':str(price),'tax_rate':str(rate),'discount':str(discount)})
+  for iid,qty,price,rate,discount,wh in zip(ids,qtys,prices,rates,discounts,warehouses):
+   if not iid:raise HTTPException(400,'Pilih barang/jasa pada setiap baris')
+   item=master(s,cid,'item',form_id(iid))
+   w=form_id(wh) or form_id(warehouse_id)
+   if w:master(s,cid,'warehouse',w)
+   if json.loads(item.extra or '{}').get('type','goods')=='goods' and not w:raise HTTPException(400,'Pilih gudang pada baris barang: '+item.name)
+   q=quantity_value(qty);pr=dec(price);rt=dec(rate);ds=dec(discount)
+   if q<=0 or pr<0 or rt not in (ZERO,D('11'),D('12')) or ds<0 or ds>dec(q*pr):raise HTTPException(400,'Qty, harga, diskon atau PPN tidak valid: '+item.name)
+   rows.append({'item_id':form_id(iid),'warehouse_id':w,'qty':str(q),'price':str(pr),'tax_rate':str(rt),'discount':str(ds)})
   if not rows:raise HTTPException(400,'Tambahkan minimal satu barang/jasa')
-  p={'items':rows,'control_account':(form.get('control_account') or ('1100' if kind.startswith('sale') else '2000')),'invoice_discount':str(form.get('invoice_discount') or '0'),'due_date':str(form.get('due_date') or ''),'salesman_id':int(form.get('salesman_id') or 0) if kind=='sale' else 0,'pay_cash':bool(form.get('pay_cash')),'cash_bank_account':str(form.get('cash_bank_account') or '')}
+  seen=set()
+  for row in rows:
+   item=master(s,cid,'item',row['item_id'])
+   key=(item.id,row['warehouse_id'] if json.loads(item.extra or '{}').get('type','goods')=='goods' else 0)
+   if key in seen:raise HTTPException(400,'Barang yang sama pada gudang yang sama cukup satu baris')
+   seen.add(key)
+  inv_discount=dec(form.get('invoice_discount'))
+  if inv_discount<0 or inv_discount>sum((dec(D(z['qty'])*D(z['price']))-D(z['discount']) for z in rows),ZERO):raise HTTPException(400,'Diskon faktur tidak valid')
+  p={'items':rows,'control_account':(form.get('control_account') or ('1100' if kind.startswith('sale') else '2000')),'invoice_discount':str(inv_discount),'due_date':transaction_date(form.get('due_date')) if form.get('due_date') else '','salesman_id':form_id(form.get('salesman_id')) if kind=='sale' else 0,'pay_cash':bool(form.get('pay_cash')),'cash_bank_account':str(form.get('cash_bank_account') or '')}
+  p['control_account']=account_for(s,cid,p['control_account'],('receivable',) if kind.startswith('sale') else ('payable',)).code
   if kind in ('sale','purchase') and p['pay_cash']:account_for(s,cid,p['cash_bank_account'],('cash','bank'))
   if kind=='sale' and p['salesman_id']:master(s,cid,'salesman',p['salesman_id'])
-  if kind.endswith('return'):p['source_id']=int(form.get('source_id') or 0)
+  if kind.endswith('return'):p['source_id']=form_id(form.get('source_id'))
   return p
  if kind=='journal':
   entries=[]
-  parties=form.getlist('line_party_id[]')
-  for i,(code,dr,cr) in enumerate(zip(form.getlist('account[]'),form.getlist('debit[]'),form.getlist('credit[]'))):
-   if code and (dec(dr) or dec(cr)):
-    entry={'account':code,'debit':str(dr or 0),'credit':str(cr or 0),'party_id':int(parties[i] or 0) if i<len(parties) else 0}
-    a=account_for(s,cid,code)
-    if account_type(a) in ('receivable','payable'):
-     if not entry['party_id']:raise HTTPException(400,'Akun Piutang/Hutang harus memilih pelanggan/pemasok')
-     master(s,cid,'customer' if account_type(a)=='receivable' else 'supplier',entry['party_id'])
-    entries.append(entry)
+  codes=form.getlist('account[]');debits=form.getlist('debit[]');credits=form.getlist('credit[]');parties=form.getlist('line_party_id[]') or ['0']*len(codes)
+  if not (len(codes)==len(debits)==len(credits)==len(parties)):raise HTTPException(400,'Rincian jurnal tidak lengkap')
+  for code,dr,cr,party in zip(codes,debits,credits,parties):
+   dr,cr=dec(dr),dec(cr)
+   if not code:
+    if dr or cr:raise HTTPException(400,'Pilih akun pada baris jurnal')
+    continue
+   if dr<0 or cr<0 or (dr and cr):raise HTTPException(400,'Isi debit atau kredit saja dan gunakan nominal positif')
+   a=account_for(s,cid,code)
+   party=form_id(party)
+   if account_type(a) in ('receivable','payable'):
+    if not party:raise HTTPException(400,'Akun Piutang/Hutang harus memilih pelanggan/pemasok')
+    master(s,cid,'customer' if account_type(a)=='receivable' else 'supplier',party)
+   else:party=0
+   entries.append({'account':a.code,'debit':str(dr),'credit':str(cr),'party_id':party})
+  if not entries:raise HTTPException(400,'Tambahkan minimal satu akun jurnal')
   return {'entries':entries}
  if kind in ('transfer','adjust'):
   return {'item_id':int(form.get('single_item_id') or 0),'qty':str(form.get('single_qty') or 0),'amount':str(form.get('single_amount') or 0),'to_warehouse':int(form.get('to_warehouse') or 0),'adjustment_account':str(form.get('adjustment_account') or '1201')}
  if kind in ('cash_in','cash_out','bank_in','bank_out'):
   codes=form.getlist('counter_account[]');amounts=form.getlist('counter_amount[]')
   if len(codes)!=len(amounts):raise HTTPException(400,'Baris akun lawan tidak lengkap')
-  lines=[{'account':code,'amount':str(value)} for code,value in zip(codes,amounts) if code]
-  if not lines:raise HTTPException(400,'Minimal satu akun lawan harus diisi')
-  return {'amount':str(form.get('amount') or 0),'cash_bank_account':form.get('cash_bank_account') or '1000','counter_lines':lines}
- return {'amount':str(form.get('amount') or 0),'bank':form.get('bank') or '1010','control_account':form.get('control_account') or ('1100' if kind=='sale_receipt' else '2000'),'invoice_id':int(form.get('invoice_id') or 0)}
+  if not codes or len(codes)>100:raise HTTPException(400,'Isi 1–100 baris akun lawan')
+  lines=[]
+  for code,value in zip(codes,amounts):
+   a=account_for(s,cid,code);n=dec(value)
+   if account_type(a) in ('cash','bank','receivable','payable') or n<=0:raise HTTPException(400,'Akun lawan atau nominal tidak valid')
+   lines.append({'account':a.code,'amount':str(n)})
+  total=dec(sum((dec(z['amount']) for z in lines),ZERO))
+  return {'amount':str(total),'cash_bank_account':account_for(s,cid,form.get('cash_bank_account') or '1000',('cash','bank')).code,'counter_lines':lines}
+ amount=dec(form.get('amount'));invoice_id=form_id(form.get('invoice_id'))
+ if amount<=0:raise HTTPException(400,'Nominal pembayaran harus positif')
+ if not invoice_id:raise HTTPException(400,'Pilih faktur outstanding untuk alokasi pembayaran')
+ inv=owned(s,Document,invoice_id,cid)
+ expected='sale' if kind=='sale_receipt' else 'purchase'
+ if inv.kind!=expected or inv.status!='posted' or inv.party_id!=form_id(form.get('party_id')):raise HTTPException(400,'Pilih faktur sesuai pelanggan/pemasok')
+ control_type=('receivable',) if expected=='sale' else ('payable',)
+ default='1100' if expected=='sale' else '2000'
+ control=account_for(s,cid,form.get('control_account') or default,control_type)
+ inv_account=account_for(s,cid,json.loads(inv.payload or '{}').get('control_account') or default,control_type)
+ if control.id!=inv_account.id:raise HTTPException(400,'Akun piutang/hutang harus sama dengan akun faktur')
+ if amount>invoice_outstanding(s,cid,inv):raise HTTPException(400,'Nominal melebihi sisa faktur')
+ return {'amount':str(amount),'bank':account_for(s,cid,form.get('bank') or '1010',('cash','bank')).code,'control_account':control.code,'invoice_id':invoice_id}
 
 @app.post('/documents/{kind}')
 async def document_add(req:Request,kind:str,number:str=Form(...),date_value:str=Form(...,alias='date'),party_id:int=Form(0),warehouse_id:int=Form(0),memo:str=Form(''),payload:str=Form('{}'),s=Depends(db)):
  u=user(req,s)
  if kind not in KINDS:raise HTTPException(404)
  if kind in ('transfer','adjust','sale_return','purchase_return') and not is_pro(s,u.company_id):raise HTTPException(403,'Fitur persediaan/retur tersedia di PRO')
- authorize(s,u,'write','documents')
- try:date.fromisoformat(date_value)
- except:raise HTTPException(400,'Tanggal tidak valid')
+ authorize(s,u,'create',doc_module(kind))
+ number=unique_document_number(s,u.company_id,number)
+ date_value=transaction_date(date_value)
  enforce_document_limit(s,u.company_id,kind,date_value)
- p=await form_payload(req,s,u.company_id,kind)
+ if kind in ('sale','purchase','sale_return','purchase_return','sale_receipt','purchase_payment') and not party_id:raise HTTPException(400,'Pilih pelanggan/pemasok')
+ p=await form_payload(req,s,u.company_id,kind,warehouse_id)
  if party_id:master(s,u.company_id,'customer' if kind in ('sale','sale_receipt','sale_return') else 'supplier' if kind in ('purchase','purchase_payment','purchase_return') else 'customer',party_id)
  if warehouse_id:master(s,u.company_id,'warehouse',warehouse_id)
- doc=Document(company_id=u.company_id,kind=kind,number=number.strip()[:60],date=date_value,party_id=party_id or None,warehouse_id=warehouse_id or None,memo=memo[:1000],payload=json.dumps(p));s.add(doc);s.flush();audit(s,u,'create','document',doc.id,doc.number);s.commit();return go('/documents/'+kind)
+ doc=Document(company_id=u.company_id,kind=kind,number=number,date=date_value,party_id=party_id or None,warehouse_id=warehouse_id or None,memo=memo[:1000],payload=json.dumps(p));s.add(doc);s.flush();audit(s,u,'create','document',doc.id,doc.number);s.commit();return go('/documents/'+kind)
 def unlock_posted_document(s,u,x):
  """Safely remove a posted document's effects before editing/deleting it.
 
@@ -1113,11 +1334,12 @@ def unlock_posted_document(s,u,x):
 
 @app.post('/documents/{kind}/{did}/reopen')
 def document_reopen(req:Request,kind:str,did:int,s=Depends(db)):
- u=user(req,s);authorize(s,u,'write','documents')
+ u=user(req,s);authorize(s,u,'edit',doc_module(kind))
  if kind in ('transfer','adjust','sale_return','purchase_return') and not is_pro(s,u.company_id):raise HTTPException(403,'Fitur ini hanya tersedia di PRO')
  x=owned(s,Document,did,u.company_id)
  if x.kind!=kind:raise HTTPException(404)
  if x.status=='posted':
+  authorize(s,u,'post',doc_module(kind))
   try:
    unlock_posted_document(s,u,x)
    audit(s,u,'reopen','document',x.id,x.number)
@@ -1127,39 +1349,43 @@ def document_reopen(req:Request,kind:str,did:int,s=Depends(db)):
 
 @app.post('/documents/{kind}/{did}/edit')
 async def document_edit(req:Request,kind:str,did:int,number:str=Form(...),date_value:str=Form(...,alias='date'),party_id:int=Form(0),warehouse_id:int=Form(0),memo:str=Form(''),payload:str=Form('{}'),s=Depends(db)):
- u=user(req,s);authorize(s,u,'write','documents')
+ u=user(req,s);authorize(s,u,'edit',doc_module(kind))
  if kind in ('transfer','adjust','sale_return','purchase_return') and not is_pro(s,u.company_id):raise HTTPException(403,'Fitur ini hanya tersedia di PRO')
  x=owned(s,Document,did,u.company_id)
  if x.kind!=kind or x.status!='draft':raise HTTPException(400,'Klik Edit pada transaksi terposting untuk membuka kembali sebagai Draft terlebih dahulu')
- try:date.fromisoformat(date_value)
- except:raise HTTPException(400,'Tanggal tidak valid')
+ number=unique_document_number(s,u.company_id,number,x.id)
+ date_value=transaction_date(date_value)
  if date_value[:7]!=x.date[:7]:enforce_document_limit(s,u.company_id,kind,date_value,exclude_id=x.id)
- p=await form_payload(req,s,u.company_id,kind)
+ if kind in ('sale','purchase','sale_return','purchase_return','sale_receipt','purchase_payment') and not party_id:raise HTTPException(400,'Pilih pelanggan/pemasok')
+ p=await form_payload(req,s,u.company_id,kind,warehouse_id)
  if party_id:master(s,u.company_id,'customer' if kind in ('sale','sale_receipt','sale_return') else 'supplier' if kind in ('purchase','purchase_payment','purchase_return') else 'customer',party_id)
  if warehouse_id:master(s,u.company_id,'warehouse',warehouse_id)
- x.number=number.strip()[:60];x.date=date_value;x.party_id=party_id or None;x.warehouse_id=warehouse_id or None;x.memo=memo[:1000];x.payload=json.dumps(p);audit(s,u,'edit','document',x.id,x.number);s.commit();return go('/documents/'+kind)
+ x.number=number;x.date=date_value;x.party_id=party_id or None;x.warehouse_id=warehouse_id or None;x.memo=memo[:1000];x.payload=json.dumps(p);audit(s,u,'edit','document',x.id,x.number);s.commit();return go('/documents/'+kind)
 @app.post('/documents/{kind}/{did}/delete')
 def document_delete(req:Request,kind:str,did:int,s=Depends(db)):
- u=user(req,s);authorize(s,u,'write','documents')
+ u=user(req,s);authorize(s,u,'delete',doc_module(kind))
  if kind in ('transfer','adjust','sale_return','purchase_return') and not is_pro(s,u.company_id):raise HTTPException(403,'Fitur ini hanya tersedia di PRO')
  x=owned(s,Document,did,u.company_id)
  if x.kind!=kind:raise HTTPException(404)
+ if x.status=='posted':authorize(s,u,'post',doc_module(kind))
  try:
   if x.status=='posted':unlock_posted_document(s,u,x)
   audit(s,u,'delete','document',x.id,x.number)
   s.delete(x);s.commit()
  except:s.rollback();raise
- return go('/transactions')
+ role,stored=role_permissions(s,u)
+ return go('/transactions' if is_allowed(role,stored,'transactions') else '/documents/'+kind+'?view=list')
 @app.post('/documents/{kind}/{did}/post')
 def document_post(req:Request,kind:str,did:int,s=Depends(db)):
- u=user(req,s);authorize(s,u,'post','documents');x=owned(s,Document,did,u.company_id)
+ u=user(req,s);authorize(s,u,'post',doc_module(kind));x=owned(s,Document,did,u.company_id)
+ if kind in ('transfer','adjust','sale_return','purchase_return') and not is_pro(s,u.company_id):raise HTTPException(403,'Fitur ini hanya tersedia di PRO')
  if x.kind!=kind:raise HTTPException(404)
  try:post(s,x);audit(s,u,'post','document',x.id,x.number);s.commit()
  except:s.rollback();raise
  return go('/documents/'+kind)
 @app.get('/documents/sale/{did}/print/{print_type}')
 def print_sale(req:Request,did:int,print_type:str,s=Depends(db)):
- u=user(req,s);authorize(s,u,'read','documents')
+ u=user(req,s);authorize(s,u,'view','documents/sale')
  if print_type not in ('invoice','delivery'):raise HTTPException(404,'Jenis cetakan tidak ditemukan')
  doc=owned(s,Document,did,u.company_id)
  if doc.kind!='sale' or doc.status!='posted':raise HTTPException(400,'Cetak hanya tersedia untuk faktur penjualan yang sudah diposting')
@@ -1205,7 +1431,12 @@ def print_sale(req:Request,did:int,print_type:str,s=Depends(db)):
   if show('show_qty'):txt(margin+290,y,str(q.normalize()),9)
   if print_type=='invoice' and show('show_price'):txt(margin+350,y,f'{price:,.0f}',9)
   if print_type=='invoice' and show('show_total'):txt(margin+440,y,f'{base:,.0f}',9)
-  y-=22
+  y-=15
+  wid=line_warehouse(line,doc.warehouse_id)
+  if wid and json.loads(item.extra or '{}').get('type','goods')=='goods':
+   warehouse=s.get(Master,wid)
+   if warehouse and warehouse.company_id==u.company_id:txt(margin+32,y,'Gudang: '+warehouse.name[:40],8)
+  y-=12
  if print_type=='invoice':
   if y<115:pdf.showPage();header()
   pdf.line(margin,y,W-margin,y);y-=22
@@ -1226,7 +1457,7 @@ def print_sale(req:Request,did:int,print_type:str,s=Depends(db)):
 
 @app.get('/reports/{name}')
 def report(req:Request,name:str,format:str='html',start:str='',end:str='',account_id:int=0,s=Depends(db)):
- u=user(req,s);authorize(s,u,'read','reports');cid=u.company_id
+ u=user(req,s);authorize(s,u,'view','reports/'+name);cid=u.company_id
  if format not in ('html','xlsx','pdf'):raise HTTPException(400,'Format laporan tidak valid')
  if format in ('xlsx','pdf') and not is_pro(s,cid):raise HTTPException(403,'Ekspor Excel dan PDF hanya tersedia pada paket PRO')
  if name=='valuation' and not is_pro(s,cid):raise HTTPException(403,'Laporan Valuasi Persediaan khusus paket PRO')
@@ -1238,8 +1469,7 @@ def report(req:Request,name:str,format:str='html',start:str='',end:str='',accoun
   if account_id and account_id not in [a.id for a in bank_accounts]:raise HTTPException(400,'Pilih akun Kas atau Bank')
   selected=[a for a in bank_accounts if not account_id or a.id==account_id]
   today=date.today().isoformat();end=end or today;start=start or today[:4]+'-01-01'
-  try:date.fromisoformat(start);date.fromisoformat(end)
-  except ValueError:raise HTTPException(400,'Tanggal tidak valid')
+  start=transaction_date(start);end=transaction_date(end)
   if start>end:raise HTTPException(400,'Periode tidak valid')
   rows=[];docs={d.id:d for d in s.query(Document).filter_by(company_id=cid).all()}
   for a in selected:
@@ -1260,8 +1490,8 @@ def report(req:Request,name:str,format:str='html',start:str='',end:str='',accoun
  if name in ('profit','balance','ledger','cashflow'):
   today=date.today().isoformat();end=end or today;start=start or (today[:4]+'-01-01')
   if name=='balance':start='0001-01-01'
-  try:date.fromisoformat(start);date.fromisoformat(end)
-  except ValueError:raise HTTPException(400,'Format tanggal tidak valid')
+  start=transaction_date(start);end=transaction_date(end)
+  if start>end:raise HTTPException(400,'Periode tidak valid')
   if name=='balance':
    ensure_system_coas(s,cid);s.commit()
   accounts=s.query(Master).filter_by(company_id=cid,kind='coa').all()
@@ -1291,8 +1521,7 @@ def report(req:Request,name:str,format:str='html',start:str='',end:str='',accoun
    else:heads=['Aktivitas','Jumlah'];data=[['Kas dan Bank - Saldo Bersih',float(sum((D(x.debit)-D(x.credit) for x in js if system_code(am[x.account_id]) in ('1000','1010')),ZERO))]]
  elif name in ('stock','valuation'):
   today=date.today().isoformat();end=end or today;start=start or today[:4]+'-01-01'
-  try:date.fromisoformat(start);date.fromisoformat(end)
-  except ValueError:raise HTTPException(400,'Tanggal tidak valid')
+  start=transaction_date(start);end=transaction_date(end)
   if start>end:raise HTTPException(400,'Periode tidak valid')
   # All movement values come from posted Stock rows; opening is cumulative before start.
   heads=(['Kode','Barang','Gudang','Qty Awal','Qty Masuk','Qty Keluar','Qty Akhir'] if name=='stock' else
@@ -1317,7 +1546,7 @@ def report(req:Request,name:str,format:str='html',start:str='',end:str='',accoun
    else:
     data.append([item.code,item.name,float(agg['oq']),float(agg['ov']),float(agg['iq']),float(agg['iv']),float(agg['outq']),float(agg['outv']),float(finalq),float(finalv)])
  elif name in ('receivables','payables'):
-  code='1100' if name=='receivables' else '2000';heads=['Dokumen','Tanggal','Debit','Kredit'];data=[[docs[x.doc_id].number,x.date,float(x.debit),float(x.credit)] for x in js if system_code(am[x.account_id])==code]
+  typ='receivable' if name=='receivables' else 'payable';heads=['Dokumen','Tanggal','Debit','Kredit'];data=[[docs[x.doc_id].number,x.date,float(x.debit),float(x.credit)] for x in js if account_type(am[x.account_id])==typ]
  elif name=='assets':
   heads=['Kode','Aset','Harga Perolehan','Residu','Umur (bulan)','Penyusutan/Bulan'];data=[]
   for a in s.query(Master).filter_by(company_id=cid,kind='asset'):
@@ -1326,20 +1555,23 @@ def report(req:Request,name:str,format:str='html',start:str='',end:str='',accoun
  if format=='xlsx':
   wb=Workbook();ws=wb.active;ws.title='Laporan';ws.append(heads)
   for r in data:ws.append(r)
+  for row in ws.iter_rows(min_row=2):
+   for cell in row:
+    if isinstance(cell.value,(int,float)):cell.number_format='#,##0.00'
   out=io.BytesIO();wb.save(out);out.seek(0);return StreamingResponse(out,media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':f'attachment; filename="{name}.xlsx"'})
  if format=='pdf':
   out=io.BytesIO();p=Canvas(out,pagesize=A4);y=800;p.setFont('Helvetica-Bold',15);p.drawString(35,y,'Laporan '+name);y-=30;p.setFont('Helvetica',8)
   for r in [heads]+data:
    if y<45:p.showPage();y=800;p.setFont('Helvetica',8)
-   p.drawString(35,y,' | '.join(str(v)[:30] for v in r)[:115]);y-=15
+   p.drawString(35,y,' | '.join((f'{v:,.2f}'.replace(',','_').replace('.',',').replace('_','.') if isinstance(v,(int,float)) else str(v))[:30] for v in r)[:115]);y-=15
   p.save();out.seek(0);return StreamingResponse(out,media_type='application/pdf',headers={'Content-Disposition':f'attachment; filename="{name}.pdf"'})
  return page(req,s,{'stock':'Laporan Mutasi Stok Barang','valuation':'Laporan Valuasi Persediaan'}.get(name,'Laporan '+name),report_name=name,heads=heads,rows=data,report_start=start,report_end=end)
 @app.get('/settings-page')
 def settings_page(req:Request,s=Depends(db)):
- u=user(req,s);authorize(s,u,'read','settings');return page(req,s,'Pengaturan Tema',theme_settings=True)
+ u=user(req,s);authorize(s,u,'view','settings-page');return page(req,s,'Pengaturan Tema',theme_settings=True)
 @app.post('/settings')
 def settings(req:Request,theme:str=Form(...),s=Depends(db)):
- u=user(req,s);authorize(s,u,'manage','settings');c=s.get(Company,u.company_id)
+ u=user(req,s);authorize(s,u,'edit','settings-page');c=s.get(Company,u.company_id)
  if theme not in ('ocean','emerald','dark','sand'):raise HTTPException(400,'Tema tidak dikenal')
  c.theme=theme;audit(s,u,'update','settings',c.id,'Ubah tema');s.commit();return go('/settings-page')
 @app.post('/assets/{asset_id}/depreciate')
@@ -1457,7 +1689,9 @@ def admin_activate_pro(req:Request,cid:int,s=Depends(db)):
  admin_required(req);admin_post_origin(req)
  c=s.get(Company,cid)
  if not c:raise HTTPException(404)
- base=max(date.today(),date.fromisoformat(c.pro_until)) if c.plan=='pro' and c.pro_until else date.today()
+ today=business_today()
+ try:base=max(today,date.fromisoformat(c.pro_until)) if c.plan=='pro' and c.pro_until else today
+ except (ValueError,TypeError):base=today
  # One year from the activation/renewal baseline; leap day is handled.
  try:expires=base.replace(year=base.year+1)
  except ValueError:expires=base.replace(year=base.year+1,day=28)
