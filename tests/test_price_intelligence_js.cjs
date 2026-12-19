@@ -1,0 +1,12 @@
+const assert=require('node:assert/strict');
+const N=require('../app/static/number-format.js');
+const {asMinor,priceDifference}=require('../app/static/price-intelligence.js');
+assert.equal(asMinor(N,'1250000.50'),125000050n);
+assert.equal(priceDifference(N,'1.250.000,50','1000000.25'),25000025n);
+assert.equal(priceDifference(N,'999.999,99','1000000.00'),-1n);
+assert.equal(priceDifference(N,'100','100.00'),0n);
+assert.equal(priceDifference(N,'','100.00'),null);
+assert.equal(priceDifference(N,'abc','100.00'),null);
+assert.equal(priceDifference(N,'9.999.999.999.999.999,99','9999999999999999.98'),1n);
+assert.equal(N.money(asMinor(N,'1250000.50')),'Rp 1.250.000,50');
+console.log('Price comparison: exact localized amounts passed.');

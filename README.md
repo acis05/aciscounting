@@ -1,3 +1,11 @@
+# aciscounting.id v3.0.0 — Smart Audit, Acis Price Intelligence, Ke Mana Uang Saya?
+
+**Versi terbaru:** lihat [README_UPDATE_v3.0.md](README_UPDATE_v3.0.md). Ketiga laporan baru tersedia di menu Analisis Bisnis, dan riwayat harga dapat diperiksa langsung di faktur pembelian. Seluruh fitur v2.9 tetap berlaku. Riwayat versi lama di bawah.
+
+# aciscounting.id v2.9.0 — Neraca, Buku Hutang/Piutang, Multi-tab
+
+**Versi terbaru:** lihat [README_UPDATE_v2.9.md](README_UPDATE_v2.9.md). Laba ditahan tahun terdahulu dan laba/rugi tahun berjalan dihitung dalam total ekuitas; Buku Hutang/Piutang dikelompokkan per pihak dengan rincian; tab transaksi mempertahankan isian selama aplikasi terbuka. Riwayat di bawah menggambarkan versi sebelumnya.
+
 # aciscounting.id v2.8.0 — Format Qty dan Nominal Indonesia
 
 **Versi terbaru:** lihat [README_UPDATE_v2.8.md](README_UPDATE_v2.8.md). Qty bulat tidak menampilkan desimal kosong, qty pecahan tetap dapat diisi hingga empat desimal. Kolom nominal menampilkan pemisah ribuan otomatis dan mengirim nilai numerik kanonik ke server. Seluruh fitur v2.7 dan harga PRO Rp388.000/tahun tetap berlaku. Bagian berikut adalah riwayat versi.

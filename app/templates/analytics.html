@@ -1,0 +1,101 @@
+{# Three read-only analytics modules. Render only fields from the authorized report. #}
+{% macro doc_link(r) -%}
+  {% if r.get('doc_id') and r.get('kind') and can(doc_module(r.kind)) %}
+    <a href="/documents/{{r.kind}}?view=list#doc-{{r.doc_id}}">{{r.number}}</a>
+  {% elif r.get('number') %}{{r.number}}{% else %}—{% endif %}
+{%- endmacro %}
+<section class="card analytics-controls">
+  <form method="get" action="/reports/{{analytics_name}}" class="report-filter">
+    {% if analytics_name=='price_intelligence' %}
+      <label class="analysis-field">Barang / jasa<select name="item_id" required><option value="">Pilih barang / jasa</option>{% for i in price_items %}<option value="{{i.id}}" {{'selected' if i.id==price_item_id}}>{{i.code}} — {{i.name}}</option>{% endfor %}</select></label>
+      <label class="analysis-field">Pemasok<select name="supplier_id"><option value="0">Semua pemasok</option>{% for i in price_suppliers %}<option value="{{i.id}}" {{'selected' if i.id==price_supplier_id}}>{{i.code}} — {{i.name}}</option>{% endfor %}</select></label>
+    {% endif %}
+    <label>Dari tanggal<input type="date" name="start" value="{{report_start}}" required></label>
+    <label>Sampai tanggal<input type="date" name="end" value="{{report_end}}" required></label>
+    <button type="submit">{{'Periksa pembukuan' if analytics_name=='smart_audit' else 'Tampilkan'}}</button>
+  </form>
+  {% if analytics_name=='smart_audit' %}<p class="muted analysis-note">Periksa transaksi selama periode dan saldo kas, stok, serta jurnal kumulatif sampai tanggal akhir. Tidak ada data yang diubah.</p>{% endif %}
+</section>
+{% if analytics_name=='smart_audit' %}
+  {% set a=audit_result %}
+  <section class="analysis-stats">
+    <article class="card analysis-stat"><small>Temuan untuk ditinjau</small><strong class="{{'analysis-warn' if a.findings else 'analysis-good'}}">{{a.findings}}</strong><span>{{'Ada indikasi yang perlu diperiksa' if a.findings else 'Tidak ada temuan dalam aturan ini' if a.has_data else 'Belum ada data untuk diperiksa'}}</span></article>
+    <article class="card analysis-stat"><small>Pemeriksaan tanpa temuan</small><strong class="analysis-good">{{(a.passed|string ~ " / " ~ a.checks|string) if a.has_data else "—"}}</strong><span>Bukan skor audit atau opini kewajaran</span></article>
+    <article class="card analysis-stat"><small>Dokumen tercatat dalam periode</small><strong>{{a.posted}}</strong><span>{{a.journals}} baris jurnal pada periode</span></article>
+  </section>
+  <section class="card analysis-report">
+    <div class="analysis-heading"><h2>Hasil pemeriksaan</h2><span class="analysis-period">{{report_start}} s.d. {{report_end}}</span></div>
+    {% for g in a.groups %}
+      <details class="analysis-detail" {% if g.rows %}open{% endif %}>
+        <summary><span class="analysis-icon {{'analysis-warn' if g.rows else 'analysis-good'}}">{{'!' if g.rows else '✓'}}</span><span class="analysis-detail-title"><strong>{{g.title}}</strong><small>{{g.description}}</small></span><span class="analysis-tag {{'is-danger' if g.rows and g.severity=='danger' else 'is-warning' if g.rows else 'is-ok'}}">{{g.rows|length}} temuan</span></summary>
+        {% if g.rows %}
+        <div class="scroll"><table class="analysis-table"><thead><tr><th>Temuan</th><th>Dokumen / tanggal</th><th>Keterangan</th><th class="num">Nilai / qty</th></tr></thead><tbody>
+        {% for r in g.rows %}<tr><td>{{r.description}}</td><td>{% if r.get('references') %}{% for ref in r.references %}{{doc_link(ref)}}{% if not loop.last %}, {% endif %}{% endfor %}{% else %}{{doc_link(r)}}{% endif %}{% if r.get('date') %}<small class="muted analysis-block">{{r.date}}</small>{% endif %}</td><td>{{r.detail}}{% if r.get('net') is not none %}<small class="analysis-block muted">Bersih {{amoney(r.net)}} · HPP {{amoney(r.cost)}}</small>{% endif %}</td><td class="num">{% if r.get('qty') is not none %}{{r.qty|qtyfmt}}{% elif r.get('value') is not none %}{{amoney(r.value)}}{% else %}—{% endif %}</td></tr>{% endfor %}
+        </tbody></table></div>
+        {% else %}<p class="analysis-empty muted">Tidak ada temuan untuk aturan ini pada cakupan yang diperiksa.</p>{% endif %}
+      </details>
+    {% endfor %}
+  </section>
+  <p class="muted analysis-footnote">Smart Audit adalah pemeriksaan berbasis aturan, bukan pengganti audit profesional. Faktur identik dapat sah; kondisi tanpa temuan tidak menjamin seluruh pembukuan benar. Penjualan jasa dan HPP historis yang tidak tersedia tidak diklasifikasikan sebagai rugi.</p>
+{% elif analytics_name=='price_intelligence' %}
+  {% if not price_item_id %}
+    <section class="card analysis-empty-state"><h2>Pilih barang atau jasa untuk membandingkan harga</h2><p class="muted">Bandingkan harga pembelian bersih per pemasok, perubahan harga, dan faktur sumber pada periode pilihan.</p></section>
+  {% else %}
+    {% set r=price_result %}
+    <section class="analysis-hero"><div><p class="muted">Riwayat pembelian barang / jasa</p><h2>{{price_item.code}} — {{price_item.name}}</h2><span class="muted">{{report_start}} s.d. {{report_end}}</span></div></section>
+    {% if r.stats %}
+      {% set st=r.stats %}
+      <section class="analysis-stats price-stats">
+        <article class="card analysis-stat"><small>Harga bersih terakhir / unit</small><strong>{{amoney(st.latest)}}</strong><span>{{st.latest_date}} · {{st.latest_supplier}}</span></article>
+        <article class="card analysis-stat"><small>Harga bersih terendah / unit</small><strong class="analysis-good">{{amoney(st.low)}}</strong><span>Tertinggi {{amoney(st.high)}}</span></article>
+        <article class="card analysis-stat"><small>Rata-rata tertimbang / unit</small><strong>{{amoney(st.average)}}</strong><span>{{st.qty|qtyfmt}} unit · {{st.count}} faktur</span></article>
+        <article class="card analysis-stat"><small>Harga terakhir terendah antar pemasok</small><strong>{{amoney(st.best.latest) if st.best else '—'}}</strong><span>{{st.best.supplier if st.best else 'Relasi pemasok belum tersedia'}}{% if st.best %} · {{st.best.date}}{% endif %}</span></article>
+      </section>
+      <section class="card analysis-report">
+        <div class="analysis-heading"><h2>Perbandingan per pemasok</h2><small class="muted">Harga bersih / unit, sebelum PPN</small></div>
+        <div class="scroll"><table class="analysis-table"><thead><tr><th>Pemasok</th><th>Terakhir dibeli</th><th class="num">Harga terakhir</th><th class="num">Terendah</th><th class="num">Tertinggi</th><th class="num">Rata-rata</th><th class="num">Perubahan terakhir</th><th class="num">Faktur</th></tr></thead><tbody>
+        {% for g in r.suppliers %}<tr><td><strong>{{g.supplier}}</strong></td><td>{{g.date}}</td><td class="num">{{amoney(g.latest)}}</td><td class="num">{{amoney(g.low)}}</td><td class="num">{{amoney(g.high)}}</td><td class="num">{{amoney(g.average)}}</td><td class="num {{'analysis-warn' if g.change is not none and g.change>0 else 'analysis-good' if g.change is not none and g.change<0 else ''}}">{% if g.change is not none %}{{'+' if g.change>0 else ''}}{{'%0.2f'|format(g.change)|replace('.',',')}}%{% else %}—{% endif %}</td><td class="num">{{g.count}}</td></tr>{% endfor %}
+        </tbody></table></div>
+      </section>
+      <section class="card analysis-report"><div class="analysis-heading"><h2>Histori faktur pembelian</h2><small class="muted">Baris barang sama digabung per faktur</small></div>
+        <div class="scroll"><table class="analysis-table"><thead><tr><th>Tanggal</th><th>Faktur</th><th>Pemasok</th><th class="num">Qty</th><th class="num">Harga kotor/unit</th><th class="num">Harga bersih/unit</th><th class="num">Total bersih</th></tr></thead><tbody>
+        {% for h in r.rows %}<tr><td>{{h.date}}</td><td>{{doc_link(h)}}</td><td>{{h.supplier}}</td><td class="num">{{h.qty|qtyfmt}}</td><td class="num">{{amoney(h.gross_unit)}}</td><td class="num">{{amoney(h.net_unit)}}</td><td class="num">{{amoney(h.net)}}</td></tr>{% endfor %}
+        </tbody></table></div>
+      </section>
+    {% else %}<section class="card analysis-empty-state"><h2>Belum ada pembelian yang dapat dibandingkan</h2><p class="muted">Coba periode lain atau pilih Semua pemasok.</p></section>{% endif %}
+    {% if r.skipped %}<section class="card"><h2>{{r.skipped|length}} faktur tidak dapat dihitung</h2><p class="muted">Rincian tidak lengkap atau tidak valid; tidak dimasukkan dalam perbandingan.</p><ul>{% for x in r.skipped %}<li>{{doc_link(x)}} — {{x.reason}}</li>{% endfor %}</ul></section>{% endif %}
+    <p class="muted analysis-footnote">Harga bersih memperhitungkan diskon baris dan diskon faktur sebelum PPN. Rata-rata dibobot berdasarkan qty. Perubahan terakhir dibanding dua faktur terakhir pemasok yang sama pada periode. Retur, draft lama, ongkir terpisah, dan harga penawaran yang belum tercatat tidak termasuk. Harga histori bukan jaminan penawaran pemasok saat ini.</p>
+  {% endif %}
+{% elif analytics_name=='cash_explanation' %}
+  {% set b=bridge %}
+  <section class="analysis-stats price-stats">
+    <article class="card analysis-stat"><small>Kas & bank awal</small><strong>{{amoney(b.opening)}}</strong></article>
+    <article class="card analysis-stat"><small>{{'Rugi' if b.profit<0 else 'Laba'}} periode</small><strong class="{{'analysis-warn' if b.profit<0 else 'analysis-good'}}">{{amoney(b.profit)}}</strong></article>
+    <article class="card analysis-stat"><small>Perubahan kas & bank</small><strong class="{{'analysis-warn' if b.change<0 else 'analysis-good'}}">{{amoney(b.change)}}</strong></article>
+    <article class="card analysis-stat"><small>Kas & bank akhir</small><strong>{{amoney(b.closing)}}</strong></article>
+  </section>
+  {% if not b.has_data %}<p class="analysis-empty card muted">Tidak ada pergerakan jurnal dalam periode ini. Saldo awal dan akhir tetap ditampilkan.</p>{% endif %}
+  <section class="card analysis-report">
+    <div class="analysis-heading"><h2>Dari laba ke perubahan uang</h2><small class="muted">Rekonsiliasi berdasarkan jurnal · {{report_start}} s.d. {{report_end}}</small></div>
+    <p class="muted">Laba akuntansi tidak selalu sama dengan perubahan uang di kas dan bank. Angka positif menambah kontribusi terhadap kas, angka negatif menguranginya.</p>
+    {% set ns=namespace(maxv=[1,b.profit|abs,b.change|abs]|max) %}{% for g in b.groups %}{% if g.value|abs>ns.maxv %}{% set ns.maxv=g.value|abs %}{% endif %}{% endfor %}
+    <div class="analysis-bridge">
+      <details class="analysis-detail bridge-step"><summary><span class="analysis-detail-title"><strong>Laba / rugi menurut akun nominal</strong><small>Pendapatan bersih dikurangi HPP dan beban</small><span class="analysis-bar"><i class="{{'negative' if b.profit<0}}" style="width:{{(b.profit|abs/ns.maxv*100)|round(2)}}%"></i></span></span><strong class="{{'analysis-warn' if b.profit<0 else 'analysis-good'}}">{{amoney(b.profit)}}</strong></summary>
+      {% if b.profit_rows %}<div class="scroll"><table class="analysis-table"><thead><tr><th>Akun</th><th class="num">Debit</th><th class="num">Kredit</th><th class="num">Kontribusi</th></tr></thead><tbody>{% for x in b.profit_rows %}<tr><td>{% if x.account_id and can('reports/ledger') %}<a href="/reports/ledger?account_id={{x.account_id}}&amp;start={{report_start}}&amp;end={{report_end}}">{{x.name}}</a>{% else %}{{x.name}}{% endif %}</td><td class="num">{{amoney(x.debit)}}</td><td class="num">{{amoney(x.credit)}}</td><td class="num">{{amoney(x.value)}}</td></tr>{% endfor %}</tbody></table></div>{% else %}<p class="muted analysis-empty">Tidak ada mutasi akun nominal.</p>{% endif %}</details>
+      {% for g in b.groups if g.accounts or g.value %}
+        <details class="analysis-detail bridge-step"><summary><span class="analysis-detail-title"><strong>{{g.title}}</strong><small>{{g.note}}</small><span class="analysis-bar"><i class="{{'negative' if g.value<0}}" style="width:{{(g.value|abs/ns.maxv*100)|round(2)}}%"></i></span></span><strong class="{{'analysis-warn' if g.value<0 else 'analysis-good'}}">{{'+' if g.value>0 else ''}}{{amoney(g.value)}}</strong></summary>
+        <div class="scroll"><table class="analysis-table"><thead><tr><th>Akun</th><th class="num">Debit</th><th class="num">Kredit</th><th class="num">Kontribusi</th></tr></thead><tbody>{% for x in g.accounts %}<tr><td>{% if x.account_id and can('reports/ledger') %}<a href="/reports/ledger?account_id={{x.account_id}}&amp;start={{report_start}}&amp;end={{report_end}}">{{x.name}}</a>{% else %}{{x.name}}{% endif %}</td><td class="num">{{amoney(x.debit)}}</td><td class="num">{{amoney(x.credit)}}</td><td class="num">{{amoney(x.value)}}</td></tr>{% endfor %}</tbody></table></div>
+        </details>
+      {% endfor %}
+      <div class="bridge-total"><span>Perubahan kas yang dapat dijelaskan</span><strong>{{amoney(b.explained)}}</strong></div>
+      <div class="bridge-total"><span>Perubahan kas aktual (debit − kredit)</span><strong>{{amoney(b.change)}}</strong></div>
+      <div class="bridge-check {{'bridge-error' if b.gap else ''}}"><span>{{'Selisih belum terjelaskan — periksa jurnal' if b.gap else 'Rekonsiliasi sesuai'}}</span><strong>{{amoney(b.gap)}}</strong></div>
+    </div>
+  </section>
+  <section class="card analysis-report"><div class="analysis-heading"><h2>Ringkasan saldo kas & bank</h2><small class="muted">Termasuk transfer antar rekening</small></div>
+    <div class="scroll"><table class="analysis-table"><thead><tr><th>Akun</th><th class="num">Saldo awal</th><th class="num">Mutasi debit</th><th class="num">Mutasi kredit</th><th class="num">Saldo akhir</th></tr></thead><tbody>
+    {% for x in b.cash_rows %}<tr><td>{% if x.account_id and can('reports/ledger') %}<a href="/reports/ledger?account_id={{x.account_id}}&amp;start={{report_start}}&amp;end={{report_end}}">{{x.name}}</a>{% else %}{{x.name}}{% endif %}</td><td class="num">{{amoney(x.opening)}}</td><td class="num">{{amoney(x.debit)}}</td><td class="num">{{amoney(x.credit)}}</td><td class="num">{{amoney(x.closing)}}</td></tr>{% else %}<tr><td colspan="5" class="muted">Belum ada saldo atau mutasi kas.</td></tr>{% endfor %}
+    </tbody><tfoot><tr><th>Total kas & bank</th><th class="num">{{amoney(b.opening)}}</th><th class="num">{{amoney(b.debit)}}</th><th class="num">{{amoney(b.credit)}}</th><th class="num">{{amoney(b.closing)}}</th></tr></tfoot></table></div>
+  </section>
+  <p class="muted analysis-footnote">Rekonsiliasi ini menjelaskan kontribusi perubahan saldo akun, bukan klasifikasi arus kas langsung atau daftar pembayaran. Jurnal saldo awal/tutup buku bertanggal dalam periode ikut dihitung. Mutasi antar kas/bank saling meniadakan pada perubahan total; debit dan kredit bruto bisa mencakup transfer internal. Deskripsi akun mengikuti COA yang saat ini berlaku.</p>
+{% endif %}

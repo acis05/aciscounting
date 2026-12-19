@@ -7,7 +7,7 @@ from app.permissions import (
 
 class PermissionTests(unittest.TestCase):
     def test_catalog(self):
-        self.assertEqual(len(MODULES),39)
+        self.assertEqual(len(MODULES),42)
         self.assertEqual(len(ACTIONS),4)
         self.assertTrue(all(len(k)<=40 for k in MODULES))
         self.assertEqual(MODULES['documents/journal'][2],('view','create','edit','delete'))

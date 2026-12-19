@@ -1,0 +1,71 @@
+/* Applied only to the trusted accounting origin, using the existing Acis theme. */
+@media (max-width: 650px) {
+  html { -webkit-text-size-adjust:100%; }
+  main { padding: 12px 10px 28px !important; }
+  h1 { font-size: clamp(20px, 5.4vw, 27px); line-height:1.25; }
+  .card { padding: 13px !important; min-width:0; }
+  .grid { grid-template-columns: minmax(0,1fr) !important; }
+  input:not([type=checkbox]):not([type=radio]):not([type=hidden]), select, textarea {
+    min-height:44px; font-size:16px !important; max-width:100%; box-sizing:border-box;
+  }
+  button, .button-like, .page-tabs a, summary { min-height:44px; }
+  .scroll { max-width:100%; overflow-x:auto; -webkit-overflow-scrolling:touch; }
+  .transaction-form .item-table { min-width:0 !important; width:100%; display:block; }
+  .transaction-form .item-table thead { display:none; }
+  .transaction-form .item-table .line-body { display:block; width:100%; }
+  .transaction-form .item-table .line-body tr {
+    display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px;
+    padding:11px; margin:0 0 12px; border:1px solid var(--border,#dce9e1);
+    border-radius:12px; background:var(--card,#fff);
+  }
+  .transaction-form .item-table .line-body td {
+    display:block; min-width:0 !important; width:auto!important;
+    padding:0!important; border:0!important;
+  }
+  .transaction-form .item-table .line-body td:first-child,
+  .transaction-form .item-table td:has([name="line_warehouse_id[]"]),
+  .transaction-form .item-table td:has([name="line_party_id[]"]) { grid-column:1/-1; }
+  .transaction-form .item-table input, .transaction-form .item-table select {
+    min-width:0!important; width:100%!important; 
+  }
+  .transaction-form .item-table td:has([name="item_id[]"])::before {content:"Barang / jasa";}
+  .transaction-form .item-table td:has([name="line_warehouse_id[]"])::before {content:"Gudang";}
+  .transaction-form .item-table td:has([name="qty[]"])::before {content:"Qty";}
+  .transaction-form .item-table td:has([name="price[]"])::before {content:"Harga satuan";}
+  .transaction-form .item-table td:has([name="discount[]"])::before {content:"Diskon";}
+  .transaction-form .item-table td:has([name="tax_rate[]"])::before {content:"PPN";}
+  .transaction-form .item-table td:has([name="account[]"])::before {content:"Akun";}
+  .transaction-form .item-table td:has([name="line_party_id[]"])::before {content:"Pelanggan / pemasok";}
+  .transaction-form .item-table td:has([name="debit[]"])::before {content:"Debit";}
+  .transaction-form .item-table td:has([name="credit[]"])::before {content:"Kredit";}
+  .transaction-form .item-table .line-total::before {content:"Subtotal + PPN";}
+  .transaction-form .item-table td::before {display:block; font-size:12px; color:var(--muted,#657c73); margin-bottom:4px;}
+  .transaction-form .item-table .line-total {align-self:center;font-weight:700;}
+  .transaction-form .item-table .remove-line {width:100%;min-height:44px;}
+  .counter-row {grid-template-columns:1fr!important;}
+  .counter-row .counter-remove {justify-self:end;}
+}
+/* The list and its expandable editor become full-width cards, not nested wide tables. */
+@media (max-width: 650px) {
+  #transaction-list > .scroll > table {display:block; width:100%; min-width:0!important;}
+  #transaction-list > .scroll > table > thead {display:none;}
+  #transaction-list > .scroll > table > tbody {display:block; width:100%;}
+  #transaction-list > .scroll > table > tbody > tr:first-child:has(> th) {display:none;}
+  #transaction-list > .scroll > table > tbody > tr {
+    display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;
+    margin:0 0 12px;padding:12px;border:1px solid var(--border,#dce9e1);border-radius:12px;
+  }
+  #transaction-list > .scroll > table > tbody > tr > td {
+    display:block;min-width:0!important;white-space:normal;overflow-wrap:anywhere;
+    padding:0!important;border:none!important;
+  }
+  #transaction-list > .scroll > table > tbody > tr > td:nth-child(3),
+  #transaction-list > .scroll > table > tbody > tr > td:nth-child(4),
+  #transaction-list > .scroll > table > tbody > tr > td:nth-child(5) {grid-column:1/-1;}
+  #transaction-list > .scroll > table > tbody > tr > td:nth-child(1)::before {content:"Nomor";}
+  #transaction-list > .scroll > table > tbody > tr > td:nth-child(2)::before {content:"Tanggal";}
+  #transaction-list > .scroll > table > tbody > tr > td:nth-child(4)::before {content:"Ringkasan";}
+  #transaction-list > .scroll > table > tbody > tr > td::before {display:block;font-size:12px;color:var(--muted,#657c73);margin-bottom:4px;}
+  #transaction-list details {width:100%;max-width:100%;min-width:0;}
+  #transaction-list details form {max-width:100%;min-width:0;}
+}

@@ -68,27 +68,34 @@ def report_model(name,accounts,journals,documents,start,end,account_id=None):
  elif name=='balance':
   assets=group('ASET',('asset','contra_asset','cash','bank','receivable'),'debit',all_t)
   liabilities=group('LIABILITAS',('liability','payable'),'credit',all_t)
-  # Presentasi laba ditahan secara otomatis tanpa memodifikasi jurnal historis.
-  # Laba tahun sebelumnya direklasifikasi secara virtual untuk neraca; tidak double-count
-  # apabila perusahaan sudah melakukan jurnal penutupan pendapatan/beban.
-  equity=group('EKUITAS',('equity',),'credit',all_t)
+  # Virtual year-end carry-forward to the system retained-earnings account.
+  # Net nominal-account balance is used, so closing journals dated in the same
+  # fiscal year are already reflected and are not counted a second time.
   year_start=f'{end[:4]}-01-01'
   prior=totals(j for j in entries if j.date<year_start)
   current_year=totals(j for j in entries if j.date>=year_start)
   def pnl(balances):
-   result=Z
-   for a in accounts:
-    typ=account_type(a)
-    if typ=='income':result+=balance(a,balances,'credit')
-    elif typ=='contra_income':result-=balance(a,balances,'debit')
-    elif typ in ('expense','cogs'):result-=balance(a,balances,'debit')
-   return result
+   return sum((balance(a,balances,'credit') for a in accounts
+               if account_type(a) in ('income','contra_income','expense','cogs')),Z)
   retained=pnl(prior);profit=pnl(current_year)
-  add('Laba Ditahan — Akumulasi Tahun Sebelumnya',retained,1)
-  add('Laba (Rugi) tahun ini',profit,1)
-  add('JUMLAH LIABILITAS DAN EKUITAS',liabilities+equity+retained+profit,kind='grand')
-  add('SELISIH KESEIMBANGAN',assets-liabilities-equity-retained-profit,kind='check')
-  notes.append('Laba tahun sebelumnya ditampilkan sebagai Laba Ditahan secara otomatis pada Neraca; belum membentuk jurnal tutup buku. Jika sudah ada jurnal penutupan manual, jangan lakukan penutupan ulang.')
+  import json
+  equity_accounts=sorted((a for a in accounts if account_type(a)=='equity'),key=lambda x:x.code)
+  candidates=[a for a in equity_accounts if json.loads(a.extra or '{}').get('system_code')=='3100']
+  target=next(iter(candidates),None) or next((a for a in equity_accounts if a.code=='3100'),None)
+  add('EKUITAS',kind='section');equity=Z
+  for a in equity_accounts:
+   value=balance(a,all_t,'credit')+(retained if target and a.id==target.id else Z)
+   if value or (target and a.id==target.id):add(a.name,value,1,'detail',a.code)
+   equity+=value
+  if not target:
+   # report remains balanced even for legacy data without the default account.
+   add('Laba Ditahan',retained,1,'detail','3100');equity+=retained
+   notes.append('Akun sistem Laba Ditahan (3100) belum tersedia pada COA; periksa klasifikasi ekuitas.')
+  add('Laba (Rugi) tahun ini',profit,1);equity+=profit
+  add('Jumlah EKUITAS',equity,kind='subtotal')
+  add('JUMLAH LIABILITAS DAN EKUITAS',liabilities+equity,kind='grand')
+  add('SELISIH KESEIMBANGAN',assets-liabilities-equity,kind='check')
+  notes.append('Saldo akun Laba Ditahan pada Neraca mencakup saldo jurnal akun tersebut dan sisa laba/rugi seluruh tahun sebelum tahun laporan. Reklasifikasi otomatis ini tidak membuat jurnal tutup buku; jurnal manual yang sudah menutup akun nominal pada tahun yang sama tidak dihitung ulang. Buku Besar dan COA tetap menunjukkan jurnal yang benar-benar tercatat.')
  elif name=='ledger':
   selected=sorted((a for a in accounts if account_id is None or a.id==account_id),key=lambda x:x.code)
   if account_id is not None and not selected:raise HTTPException(404,'Akun tidak ditemukan')
@@ -130,7 +137,7 @@ def report_model(name,accounts,journals,documents,start,end,account_id=None):
   notes.append('Metode langsung berbasis jenis dokumen. Jurnal manual dan transaksi investasi/pendanaan belum diklasifikasikan otomatis; tinjau kelompok Belum diklasifikasikan sebelum menggunakan laporan resmi.')
  return rows,notes
 
-def export_xlsx(title,company,period,rows,notes,name):
+def export_xlsx(title,company,period,rows,notes,name,filename=None):
  wb=Workbook();ws=wb.active;ws.title='Laporan';ws.sheet_view.showGridLines=False
  ledger=name=='ledger';columns=6 if ledger else 3
  ws.merge_cells(start_row=1,start_column=1,end_row=1,end_column=columns);ws.cell(1,1,company).font=Font(size=15,bold=True,color='0A6847')
@@ -156,9 +163,9 @@ def export_xlsx(title,company,period,rows,notes,name):
  ws.freeze_panes='A6';ws.auto_filter.ref=None
  ws.print_options.horizontalCentered=True;ws.sheet_properties.pageSetUpPr.fitToPage=True;ws.page_setup.fitToWidth=1;ws.page_setup.fitToHeight=0
  out=io.BytesIO();wb.save(out);out.seek(0)
- return StreamingResponse(out,media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':f'attachment; filename="{name}.xlsx"'})
+ return StreamingResponse(out,media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':f'attachment; filename="{filename or name}.xlsx"'})
 
-def export_pdf(title,company,period,rows,notes,name):
+def export_pdf(title,company,period,rows,notes,name,filename=None):
  out=io.BytesIO();ledger=name=='ledger';doc=SimpleDocTemplate(out,pagesize=landscape(A4) if ledger else A4,rightMargin=30,leftMargin=30,topMargin=35,bottomMargin=35)
  styles=getSampleStyleSheet();styles.add(ParagraphStyle(name='CompanyV7',parent=styles['Heading2'],textColor=colors.HexColor('#0D6D4B'),spaceAfter=4));styles.add(ParagraphStyle(name='HeadV7',parent=styles['Normal'],fontSize=9,textColor=colors.white,leading=12));styles.add(ParagraphStyle(name='NoteV7',parent=styles['Normal'],fontSize=8,leading=11,textColor=colors.HexColor('#475569')))
  story=[Paragraph(escape(company),styles['CompanyV7']),Paragraph(escape(title),styles['Heading2']),Paragraph(escape(period),styles['NoteV7']),Spacer(1,12)]
@@ -178,4 +185,4 @@ def export_pdf(title,company,period,rows,notes,name):
  table.setStyle(TableStyle(ts));story.append(table);story.append(Spacer(1,14))
  for note in notes:story.append(Paragraph('Catatan: '+escape(note),styles['NoteV7']))
  doc.build(story);out.seek(0)
- return StreamingResponse(out,media_type='application/pdf',headers={'Content-Disposition':f'attachment; filename="{name}.pdf"'})
+ return StreamingResponse(out,media_type='application/pdf',headers={'Content-Disposition':f'attachment; filename="{filename or name}.pdf"'})

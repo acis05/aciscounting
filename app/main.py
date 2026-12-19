@@ -3,7 +3,7 @@ from datetime import datetime, date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from contextlib import contextmanager
 from fastapi import FastAPI, Request, Depends, Form, HTTPException, UploadFile, File
-from fastapi.responses import RedirectResponse, StreamingResponse, Response, HTMLResponse
+from fastapi.responses import RedirectResponse, StreamingResponse, Response, HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
@@ -21,6 +21,8 @@ from reportlab.lib.pagesizes import A4, A5, letter
 from reportlab.lib.utils import simpleSplit, ImageReader
 from html import escape
 from app.financial_reports import report_model, export_xlsx, export_pdf
+from app.party_ledger import party_ledger, party_export_rows
+from app.business_analytics import smart_audit, price_intelligence, cash_bridge, cents
 
 D=Decimal
 ZERO=D('0.00')
@@ -225,7 +227,7 @@ def ensure_system_coas(s,cid):
  existing=s.query(Master).filter_by(company_id=cid,kind='coa').all()
  for x in existing:
   code=system_code(x)
-  if code in ('1000','1010','1100','2000','5000'):
+  if code in ('1000','1010','1100','2000','5000','3100'):
    data=json.loads(x.extra or '{}');data['type']=SYSTEM_CODES[code][1];data['system_code']=code;x.extra=json.dumps(data)
  aliases={system_code(x) for x in existing}
  for code,(name,typ) in SYSTEM_CODES.items():
@@ -1582,14 +1584,99 @@ def print_sale(req:Request,did:int,print_type:str,s=Depends(db)):
  filename=('faktur-' if print_type=='invoice' else 'surat-jalan-')+str(doc.id)+'.pdf'
  return StreamingResponse(output,media_type='application/pdf',headers={'Content-Disposition':f'inline; filename="{filename}"'})
 
+# New reports are read-only and tenant-scoped. An explicit analytics module
+# permission is necessary for drill-down data; purchase-form endpoint also
+# enforces access to the source module.
+def analytics_currency(value):
+ return 'Rp '+f'{cents(value):,.2f}'.replace(',','_').replace('.',',').replace('_','.')
+
+ANALYTICS_TITLES={'smart_audit':'Smart Audit','price_intelligence':'Acis Price Intelligence','cash_explanation':'Ke Mana Uang Saya?'}
+def analytics_period(name,start,end):
+ end=transaction_date(end or business_today().isoformat())
+ start=transaction_date(start or (end[:4]+'-01-01' if name=='price_intelligence' else end[:7]+'-01'))
+ if start>end:raise HTTPException(400,'Tanggal awal tidak boleh melebihi tanggal akhir')
+ return start,end
+
+@app.get('/analytics/price_quote')
+def price_quote(req:Request,item_id:int,end:str='',exclude_id:int=0,s=Depends(db)):
+ u=user(req,s);authorize(s,u,'view','reports/price_intelligence');authorize(s,u,'view','documents/purchase');cid=u.company_id
+ end=transaction_date(end or business_today().isoformat())
+ start=(date.fromisoformat(end)-timedelta(days=min(365,date.fromisoformat(end).toordinal()-1))).isoformat()
+ item=master(s,cid,'item',item_id)
+ if exclude_id:
+  d=owned(s,Document,exclude_id,cid)
+  if d.kind!='purchase':raise HTTPException(400,'Dokumen bukan faktur pembelian')
+ suppliers=s.query(Master).filter_by(company_id=cid,kind='supplier').all()
+ docs=s.query(Document).filter(Document.company_id==cid,Document.kind=='purchase',Document.status=='posted',Document.date>=start,Document.date<=end).all()
+ result=price_intelligence(docs,[item],suppliers,item_id,start,end,exclude_id=exclude_id)
+ stats=result['stats']
+ # Decimal strings preserve the accounting values and avoid float conversion.
+ def price(v):return format(cents(v),'f')
+ return JSONResponse({'item':item.name,'start':start,'end':end,'count':stats['count'] if stats else 0,
+  'skipped':len(result['skipped']),'latest_gross':price(stats['latest_gross']) if stats else None,
+  'latest_date':stats['latest_date'] if stats else None,'latest_supplier':stats['latest_supplier'] if stats else None,
+  'low_gross':price(stats['low_gross']) if stats else None,'latest_net':price(stats['latest']) if stats else None,
+  'suppliers':[{'supplier':g['supplier'],'date':g['date'],'gross':price(g['latest_gross']),'net':price(g['latest']),'count':g['count']} for g in result['suppliers'][:5]]},
+  headers={'Cache-Control':'no-store'})
+
+def analytics_report(req,s,u,name,start,end,item_id,supplier_id,format):
+ cid=u.company_id;start,end=analytics_period(name,start,end)
+ context=dict(analytics_name=name,report_start=start,report_end=end,amoney=analytics_currency)
+ if name=='price_intelligence':
+  items=s.query(Master).filter_by(company_id=cid,kind='item').order_by(Master.name,Master.code).all()
+  suppliers=s.query(Master).filter_by(company_id=cid,kind='supplier').order_by(Master.name,Master.code).all()
+  if item_id and item_id not in [i.id for i in items]:raise HTTPException(404,'Barang / jasa tidak ditemukan')
+  if supplier_id and supplier_id not in [i.id for i in suppliers]:raise HTTPException(404,'Pemasok tidak ditemukan')
+  docs=s.query(Document).filter(Document.company_id==cid,Document.kind=='purchase',Document.status=='posted',Document.date>=start,Document.date<=end).all() if item_id else []
+  result=price_intelligence(docs,items,suppliers,item_id,start,end,supplier_id)
+  context.update(price_result=result,price_items=items,price_suppliers=suppliers,price_item_id=item_id,price_supplier_id=supplier_id,
+                 price_item=next((i for i in items if i.id==item_id),None))
+ else:
+  accounts=s.query(Master).filter_by(company_id=cid,kind='coa').all()
+  items=s.query(Master).filter_by(company_id=cid,kind='item').all()
+  journals=s.query(Journal).filter(Journal.company_id==cid,Journal.date<=end).all()
+  if name=='cash_explanation':
+   result=cash_bridge(accounts,items,journals,start,end);context.update(bridge=result)
+  else:
+   warehouses=s.query(Master).filter_by(company_id=cid,kind='warehouse').all()
+   parties=s.query(Master).filter(Master.company_id==cid,Master.kind.in_(('customer','supplier'))).all()
+   docs=s.query(Document).filter(Document.company_id==cid,Document.date<=end).all()
+   stocks=s.query(Stock).filter(Stock.company_id==cid,Stock.date<=end).all()
+   links={x.journal_id:x.party_id for x in s.query(JournalParty).join(Journal,Journal.id==JournalParty.journal_id).filter(JournalParty.company_id==cid,Journal.company_id==cid,Journal.date>=start,Journal.date<=end)}
+   result=smart_audit(accounts,items,warehouses,parties,docs,journals,stocks,links,start,end);context.update(audit_result=result)
+ if format!='html':
+  raise HTTPException(400,'Analisis ini tersedia dalam tampilan web. Gunakan fungsi cetak browser bila diperlukan.')
+ return page(req,s,ANALYTICS_TITLES[name],**context)
+
 @app.get('/reports/{name}')
-def report(req:Request,name:str,format:str='html',start:str='',end:str='',account_id:int=0,s=Depends(db)):
+def report(req:Request,name:str,format:str='html',start:str='',end:str='',account_id:int=0,item_id:int=0,supplier_id:int=0,s=Depends(db)):
  u=user(req,s);authorize(s,u,'view','reports/'+name);cid=u.company_id
  if format not in ('html','xlsx','pdf'):raise HTTPException(400,'Format laporan tidak valid')
  if format in ('xlsx','pdf') and not is_pro(s,cid):raise HTTPException(403,'Ekspor Excel dan PDF hanya tersedia pada paket PRO')
  if name=='valuation' and not is_pro(s,cid):raise HTTPException(403,'Laporan Valuasi Persediaan khusus paket PRO')
  if name=='cashflow' and not is_pro(s,cid):raise HTTPException(403,'Laporan Arus Kas tersedia pada paket PRO')
  if name in ('assets',):raise HTTPException(404,'Modul aset tetap tidak tersedia')
+ if name in ANALYTICS_TITLES:return analytics_report(req,s,u,name,start,end,item_id,supplier_id,format)
+ if name in ('receivables','payables'):
+  # All journal amounts on AP/AR accounts reconcile to the account ledger.
+  today=business_today().isoformat();end=transaction_date(end or today);start=transaction_date(start or end[:4]+'-01-01')
+  if start>end:raise HTTPException(400,'Periode tidak valid')
+  typ='receivable' if name=='receivables' else 'payable'
+  accounts=[a for a in s.query(Master).filter_by(company_id=cid,kind='coa') if account_type(a)==typ]
+  parties=s.query(Master).filter_by(company_id=cid,kind='customer' if typ=='receivable' else 'supplier').all()
+  js=s.query(Journal).filter(Journal.company_id==cid,Journal.account_id.in_([a.id for a in accounts]),Journal.date<=end).order_by(Journal.date,Journal.id).all()
+  links={x.journal_id:x.party_id for x in s.query(JournalParty).join(Journal,Journal.id==JournalParty.journal_id).filter(JournalParty.company_id==cid,Journal.company_id==cid,Journal.account_id.in_([a.id for a in accounts]),Journal.date<=end)}
+  docs=s.query(Document).filter_by(company_id=cid).all()
+  groups,totals=party_ledger(typ,accounts,parties,js,docs,links,start,end)
+  title='Buku Piutang' if typ=='receivable' else 'Buku Hutang'
+  period='Periode '+start+' s.d. '+end
+  notes=['Saldo positif menunjukkan '+('piutang' if typ=='receivable' else 'hutang')+'; saldo negatif tetap ditampilkan. Saldo awal mencakup seluruh jurnal sebelum periode.']
+  if any(g['party_id']==0 for g in groups):notes.append('Kelompok Tanpa '+('pelanggan' if typ=='receivable' else 'pemasok')+' berisi jurnal lama tanpa relasi pihak yang valid. Nilainya tetap masuk total agar cocok dengan Buku Besar.')
+  if format in ('xlsx','pdf'):
+   rows=party_export_rows(groups,totals)
+   exporter=export_xlsx if format=='xlsx' else export_pdf
+   return exporter(title,s.get(Company,cid).name,period,rows,notes,'ledger',filename=name)
+  return page(req,s,title,report_name=name,party_groups=groups,party_totals=totals,party_label='Pelanggan' if typ=='receivable' else 'Pemasok',report_start=start,report_end=end,report_period=period,financial_notes=notes)
  if name=='bank':
   accounts=s.query(Master).filter_by(company_id=cid,kind='coa').order_by(Master.code).all()
   bank_accounts=[a for a in accounts if account_type(a) in ('cash','bank')]
@@ -1672,8 +1759,6 @@ def report(req:Request,name:str,format:str='html',start:str='',end:str='',accoun
     data.append([item.code,item.name,warehouses[wid].name if wid in warehouses else '—',float(agg['oq']),float(agg['iq']),float(agg['outq']),float(finalq)])
    else:
     data.append([item.code,item.name,float(agg['oq']),float(agg['ov']),float(agg['iq']),float(agg['iv']),float(agg['outq']),float(agg['outv']),float(finalq),float(finalv)])
- elif name in ('receivables','payables'):
-  typ='receivable' if name=='receivables' else 'payable';heads=['Dokumen','Tanggal','Debit','Kredit'];data=[[docs[x.doc_id].number,x.date,float(x.debit),float(x.credit)] for x in js if account_type(am[x.account_id])==typ]
  elif name=='assets':
   heads=['Kode','Aset','Harga Perolehan','Residu','Umur (bulan)','Penyusutan/Bulan'];data=[]
   for a in s.query(Master).filter_by(company_id=cid,kind='asset'):

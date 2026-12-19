@@ -45,7 +45,7 @@
   });
 
   // Search dropdown choices without changing the selected value or the submitted field.
-  const searchFields = new Set(['party_id','warehouse_id','line_warehouse_id[]','item_id[]','single_item_id','to_warehouse','opening_warehouse','account[]','line_party_id[]','control_account','cash_bank_account','counter_account[]','bank','invoice_id','source_id','salesman_id','account_id','adjustment_account','inventory_account','cogs_account','income_account','expense_account','unit']);
+  const searchFields = new Set(['party_id','warehouse_id','line_warehouse_id[]','item_id[]','single_item_id','item_id','supplier_id','to_warehouse','opening_warehouse','account[]','line_party_id[]','control_account','cash_bank_account','counter_account[]','bank','invoice_id','source_id','salesman_id','account_id','adjustment_account','inventory_account','cogs_account','income_account','expense_account','unit']);
   function refreshSearch(select) {
     const query = (select._searchInput?.value || '').toLocaleLowerCase('id-ID').trim();
     for (const opt of select.options) {
@@ -69,8 +69,8 @@
 
   // List search matches actual data cells, not the text of nested draft edit forms.
   if (/^\/(masters\/|documents\/|transactions|reports\/|subledger|audit-trail|access)/.test(location.pathname)) {
-    document.querySelectorAll('main table:not(.item-table)').forEach(table => {
-      if (table.closest('form') || table.parentElement.closest('table')) return;
+    document.querySelectorAll('main table:not(.item-table):not(.party-ledger)').forEach(table => {
+      if (table.closest('form, .analysis-detail') || table.parentElement.closest('table')) return;
       const rows = [...table.rows].filter(r => r.cells.length > 1 && r.cells[0].tagName === 'TD');
       const texts = rows.map(row => [...row.cells].filter(c => !c.querySelector('form,details,button,.detail-link')).map(c => c.textContent).join(' ').toLocaleLowerCase('id-ID'));
       const wrap = document.createElement('div'); wrap.className='table-search';

@@ -10,6 +10,7 @@ const fixtures=process.argv[2];const root=path.resolve(__dirname,'..');
    const url=new URL(r.request().url());
    if(r.request().method()==='POST'){posted=new URLSearchParams(r.request().postData());return r.fulfill({contentType:'text/html',body:'OK'});}
    if(url.pathname.startsWith('/documents/')||url.pathname.startsWith('/masters/'))return r.fulfill({contentType:'text/html',body:fs.readFileSync(path.join(fixtures,(url.pathname.startsWith('/masters')?'master':url.pathname.split('/')[2])+'.html'))});
+   if(url.pathname==='/static/workspace.js')return r.fulfill({contentType:'application/javascript',body:''});
    if(url.pathname.startsWith('/static/')&&/\.(js|css)$/.test(url.pathname))return r.fulfill({contentType:url.pathname.endsWith('.js')?'application/javascript':'text/css',body:fs.readFileSync(root+'/app'+url.pathname)});
    return r.fulfill({status:404,body:''});
   });

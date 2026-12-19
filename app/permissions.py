@@ -5,7 +5,7 @@ are consulted only if that module/action has no new explicit rule.
 """
 from datetime import date, datetime, timezone, timedelta
 
-APP_VERSION = '2.8.0'
+APP_VERSION = '3.0.0'
 PRO_PRICE_IDR = 388000
 PRO_PRICE_LABEL = 'Rp'+f'{PRO_PRICE_IDR:,}'.replace(',','.')
 ROLES = {
@@ -40,6 +40,14 @@ add('Laporan', VIEW, [('reports/journals','Semua Jurnal'),('reports/profit','Lab
     ('subledger','Buku Besar Pembantu'),('reports/trial','Neraca Saldo'),('reports/receivables','Buku Piutang'),
     ('reports/payables','Buku Hutang'),('reports/stock','Mutasi Stok Barang'),('reports/valuation','Valuasi Persediaan'),
     ('reports/bank','Buku Kas Bank')])
+ANALYTICS_DEFAULT_ROLES = {
+    'reports/smart_audit': {'admin','accounting'},
+    'reports/price_intelligence': {'admin','accounting','purchasing'},
+    'reports/cash_explanation': {'admin','accounting'},
+}
+add('Analisis Bisnis', VIEW, [('reports/smart_audit','Smart Audit'),
+    ('reports/price_intelligence','Acis Price Intelligence'),
+    ('reports/cash_explanation','Ke Mana Uang Saya?')])
 add('Pengaturan', CHANGE, [('print-design','Desain Cetakan'),('settings-page','Pengaturan Tema'),
     ('settings/cutoff','Tanggal Mulai Pakai')])
 # Only owner can modify membership/permissions; info is always visible.
@@ -88,6 +96,7 @@ def is_allowed(role, stored, module, action='view'):
     def raw(a):
         key=(module,a)
         if key in stored:return bool(stored[key])
+        if module in ANALYTICS_DEFAULT_ROLES and role not in ANALYTICS_DEFAULT_ROLES[module]:return False
         old=legacy_key(module,a)
         if old is None:return a=='view'
         if old in stored:return bool(stored[old])
