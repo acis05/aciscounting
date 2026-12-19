@@ -215,6 +215,70 @@ class TransactionsTests(unittest.TestCase):
             self.assertEqual(s.query(Document).filter_by(company_id=self.cid).count(),0)
             self.assertEqual(s.query(Journal).filter_by(company_id=self.cid).count(),0)
 
+    def test_edit_old_purchase_recalculates_sale_cost_and_stock(self):
+        purchase=self.save('purchase','PB-OLD',{**self.lines('purchase'),'date':'2026-12-10'})
+        sale=self.save('sale','PJ-LATER',{**self.lines('sale'),'date':'2026-12-12'})
+        payment=self.save('purchase_payment','PAY-OLD',{'party_id':str(self.supplier),'invoice_id':str(purchase),'amount':'100000','bank':'1010','control_account':'2000','date':'2026-12-13'})
+        fields={**self.lines('purchase'),'price[]':['150000','150000']}
+        r=self.client.post(f'/documents/purchase/{purchase}/edit',data={'number':'PB-OLD','date':'2026-12-09',**fields},follow_redirects=False)
+        self.assertEqual(r.status_code,303,r.text)
+        with Session() as db:
+            self.assertEqual(db.get(Document,purchase).date,'2026-12-09')
+            self.assertEqual(db.get(Document,payment).status,'posted')
+            sales=json.loads(db.get(Document,sale).payload)
+            self.assertEqual(sum(float(x['posted_cost']) for x in sales['items']),450000)
+            self.assertEqual(sum(x.value for x in db.query(Stock).filter_by(company_id=self.cid)),750000)
+            self.assertEqual(sum(x.qty for x in db.query(Stock).filter_by(company_id=self.cid)),5)
+            self.assertEqual(db.query(Journal).filter_by(doc_id=payment).count(),2)
+        self.assert_recorded('sale',sale)
+        self.assert_recorded('purchase',purchase)
+
+    def test_edit_old_sale_after_new_purchase_and_rollback_if_negative(self):
+        p=self.save('purchase','PB-1',{**self.lines('purchase'),'date':'2026-12-10'})
+        sale=self.save('sale','PJ-1',{**self.lines('sale'),'date':'2026-12-12'})
+        self.save('purchase','PB-2',{**self.lines('purchase'),'price[]':['200000','200000'],'date':'2026-12-14'})
+        fields={**self.lines('sale'),'qty[]':['3','2']}
+        r=self.client.post(f'/documents/sale/{sale}/edit',data={'number':'PJ-1','date':'2026-12-11',**fields},follow_redirects=False)
+        self.assertEqual(r.status_code,303,r.text)
+        with Session() as db:
+            self.assertEqual(sum(float(x['posted_cost']) for x in json.loads(db.get(Document,sale).payload)['items']),500000)
+            before=[(x.id,x.doc_id,x.qty,x.value) for x in db.query(Stock).filter_by(company_id=self.cid).order_by(Stock.id)]
+        # Future stock must not make an impossible historical sale valid.
+        r=self.client.post(f'/documents/sale/{sale}/edit',data={'number':'PJ-1','date':'2026-12-11',**fields,'qty[]':['6','2']},follow_redirects=False)
+        self.assertEqual(r.status_code,400,r.text)
+        with Session() as db:
+            self.assertEqual(before,[(x.id,x.doc_id,x.qty,x.value) for x in db.query(Stock).filter_by(company_id=self.cid).order_by(Stock.id)])
+
+    def test_cutoff_can_move_without_rewriting_history(self):
+        p=self.save('purchase','PB-HISTORY',{**self.lines('purchase'),'date':'2026-12-10'})
+        with Session() as db:
+            before=[(x.id,x.date,x.qty,x.value) for x in db.query(Stock).filter_by(doc_id=p)]
+        r=self.client.post('/settings/cutoff',data={'cutoff_date':'2026-12-20'},follow_redirects=True)
+        self.assertEqual(r.status_code,200,r.text)
+        self.assertIn('berhasil disimpan',r.text)
+        with Session() as db:
+            self.assertEqual(db.get(Company,self.cid).cutoff_date,'2026-12-20')
+            self.assertEqual(db.get(Document,p).date,'2026-12-10')
+            self.assertEqual(before,[(x.id,x.date,x.qty,x.value) for x in db.query(Stock).filter_by(doc_id=p)])
+        self.save('sale','PJ-HISTORY',{**self.lines('sale'),'date':'2026-12-11'})
+        r=self.client.post(f'/documents/purchase/{p}/edit',data={'number':'PB-HISTORY','date':'2026-12-09',**self.lines('purchase')},follow_redirects=False)
+        self.assertEqual(r.status_code,303,r.text)
+
+    def test_backdated_purchase_recalculates_later_sale(self):
+        self.save('purchase','PB-FIRST',{**self.lines('purchase'),'date':'2026-12-10'})
+        sale=self.save('sale','PJ-LATER',{**self.lines('sale'),'date':'2026-12-12'})
+        self.save('purchase','PB-BACK',{**self.lines('purchase'),'date':'2026-12-11','price[]':['200000','200000']})
+        with Session() as db:
+            self.assertEqual(sum(float(x['posted_cost']) for x in json.loads(db.get(Document,sale).payload)['items']),450000)
+
+    def test_paid_invoice_cannot_be_reduced_below_payment(self):
+        purchase=self.save('purchase','PB-PAID',{**self.lines('purchase'),'date':'2026-12-10'})
+        self.save('purchase_payment','PAY-PAID',{'party_id':str(self.supplier),'invoice_id':str(purchase),'amount':'800000','bank':'1010','control_account':'2000','date':'2026-12-11'})
+        r=self.client.post(f'/documents/purchase/{purchase}/edit',data={'number':'PB-PAID','date':'2026-12-10',**self.lines('purchase'),'price[]':['90000','90000']},follow_redirects=False)
+        self.assertEqual(r.status_code,400,r.text)
+        with Session() as db:
+            self.assertEqual(json.loads(db.get(Document,purchase).payload)['amount'],'800000.00')
+
 
 if __name__=='__main__':
     unittest.main()

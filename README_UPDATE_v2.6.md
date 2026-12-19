@@ -1,3 +1,5 @@
+> Catatan historis: pembatasan edit mutasi stok terbaru dan tanggal mulai pakai digantikan pada v2.7; lihat README_UPDATE_v2.7.md.
+
 # aciscounting.id v2.6.0 — Pencatatan Otomatis & Harga PRO
 
 Basis: source v2.5.0. Seluruh fitur v2.4/v2.5, modul aktif, tampilan, informasi masa berlaku paket, dan konfigurasi Railway dipertahankan kecuali perubahan berikut.

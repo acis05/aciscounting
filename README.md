@@ -1,3 +1,7 @@
+# aciscounting.id v2.7.0 — Edit Faktur Historis & Tanggal Mulai Pakai Fleksibel
+
+**Versi terbaru:** lihat [README_UPDATE_v2.7.md](README_UPDATE_v2.7.md). Faktur historis dapat diedit, termasuk tanggal, dengan penghitungan ulang otomatis persediaan dan HPP. Tanggal mulai pakai dapat diubah tanpa memindahkan data lama. Auto posting, harga PRO Rp388.000/tahun, dan CRUD tetap berlaku. Dokumen di bawah adalah riwayat versi.
+
 # aciscounting.id v2.6.0 — Pencatatan Otomatis & Harga PRO Baru
 
 **Panduan versi terbaru:** lihat [README_UPDATE_v2.6.md](README_UPDATE_v2.6.md). Sejak versi ini transaksi langsung tercatat saat disimpan, termasuk impor Excel; tidak ada alur simpan draft, posting manual, atau buka ulang. Harga PRO Rp388.000/tahun/perusahaan. Catatan di bawah adalah riwayat versi terdahulu, bukan petunjuk alur transaksi v2.6.

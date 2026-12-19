@@ -11,6 +11,7 @@ from sqlalchemy import create_engine, Column, Integer, String, ForeignKey, DateT
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.exc import IntegrityError
 from app.validation import COA_LABELS, iso_date, numeric, line_warehouse
+from app.replay import ReplayNode, plan_replay
 from app.permissions import APP_VERSION, PRO_PRICE_LABEL, ROLES, MODULES, ACTIONS, doc_module, is_allowed, role_matrix, matrix_from_form, subscription_info, business_today
 from argon2 import PasswordHasher
 from openpyxl import Workbook, load_workbook
@@ -265,9 +266,13 @@ def lines(s,doc,entries):
     if doc.kind=='journal':
      party=int(journal_entries[idx].get('party_id') or 0)
     if party:s.add(JournalParty(journal_id=j.id,company_id=doc.company_id,party_id=party))
-def balances(s,cid,item,warehouse=None):
+def balances(s,cid,item,warehouse=None,at_doc=None):
  q=s.query(Stock).filter_by(company_id=cid,item_id=item)
  if warehouse:q=q.filter_by(warehouse_id=warehouse)
+ if at_doc:
+  # Opening balances are first on their own date; normal movements use stable document ID order.
+  opening_ids=s.query(Document.id).filter_by(company_id=cid,kind='opening')
+  q=q.filter(or_(Stock.date<at_doc.date, (Stock.date==at_doc.date)&or_(Stock.doc_id<=at_doc.id,Stock.doc_id.in_(opening_ids))))
  rows=q.order_by(Stock.date,Stock.id).all()
  return sum((D(x.qty) for x in rows),D(0)),sum((D(x.value) for x in rows),D(0))
 def move(s,doc,item,warehouse,qty,value):
@@ -275,11 +280,11 @@ def move(s,doc,item,warehouse,qty,value):
  s.add(Stock(company_id=doc.company_id,doc_id=doc.id,date=doc.date,item_id=item,warehouse_id=warehouse,qty=qty,value=dec(value),unit_cost=(dec(value)/D(qty) if qty else 0)))
 def stockout(s,doc,item,warehouse,qty):
  if qty<=0:raise HTTPException(400,'Jumlah harus positif')
- whq,_=balances(s,doc.company_id,item,warehouse)
+ whq,_=balances(s,doc.company_id,item,warehouse,at_doc=doc)
  if whq<qty:raise HTTPException(400,'Stok gudang tidak cukup')
- totalq,totalv=balances(s,doc.company_id,item)
+ totalq,totalv=balances(s,doc.company_id,item,at_doc=doc)
  cost=(totalv/totalq) if totalq>0 else D(0)
- value=dec(cost*qty);move(s,doc,item,warehouse,-qty,-value);return value
+ value=dec(totalv if qty==totalq else cost*qty);move(s,doc,item,warehouse,-qty,-value);return value
 
 def invoice_outstanding(s,cid,invoice):
  """Outstanding for an invoice using explicit invoice-linked posted receipts/payments."""
@@ -301,12 +306,7 @@ def record_transaction(s,doc):
  if doc.kind=='depreciation':raise HTTPException(403,'Aset tetap dinonaktifkan')
  ensure_system_coas(s,doc.company_id)
  c=s.get(Company,doc.company_id)
- if c.cutoff_date and doc.date<c.cutoff_date:raise HTTPException(400,'Tanggal transaksi sebelum tanggal mulai pakai aplikasi')
  if c.locked_through and doc.date<=c.locked_through:raise HTTPException(400,'Periode sudah dikunci')
- # Block backdated stock transactions to keep moving-average costs stable.
- if doc.kind in ('sale','purchase','sale_return','purchase_return','transfer','adjust'):
-  latest=s.query(func.max(Stock.date)).filter_by(company_id=doc.company_id).scalar()
-  if latest and doc.date<latest:raise HTTPException(400,'Tanggal tidak boleh sebelum mutasi stok terbaru; gunakan tanggal yang sesuai')
  p=json.loads(doc.payload);amount=dec(p.get('amount',0));qty=quantity_value(p.get('qty',0));item=form_id(p.get('item_id'));wh=int(doc.warehouse_id or 0);k=doc.kind;E=[]
  if k in ('sale_receipt','purchase_payment'):
   if amount<=0:raise HTTPException(400,'Nominal pembayaran harus lebih besar dari nol')
@@ -843,7 +843,7 @@ async def import_documents(req:Request,kind:str,file:UploadFile=File(...),s=Depe
   for d in sorted(prepared,key=lambda x:x.date):
    enforce_document_limit(s,u.company_id,d.kind,d.date)
    s.add(d);s.flush()
-   try:record_transaction(s,d)
+   try:record_with_replay(s,u,d)
    except HTTPException as exc:raise HTTPException(exc.status_code,f'Impor dibatalkan, dokumen {d.number}: {exc.detail}') from exc
    audit(s,u,'record','document',d.id,d.number)
   audit(s,u,'import','document',0,f'{kind}: {len(prepared)} transaksi tercatat')
@@ -898,7 +898,6 @@ def opening_balance(s,u,x,amount,qty=ZERO,unit_cost=ZERO,warehouse_id=0):
  """One auditable opening document per master; replacement is atomic and blocks later stock moves."""
  c=s.get(Company,u.company_id)
  if not c.cutoff_date:raise HTTPException(400,'Atur Tanggal Mulai Pakai di Pengaturan terlebih dahulu')
- if c.locked_through and c.cutoff_date<=c.locked_through:raise HTTPException(400,'Saldo awal berada dalam periode terkunci')
  if x.kind=='coa' and account_type(x) in ('receivable','payable'):
   if amount:raise HTTPException(400,'Saldo awal Piutang/Hutang harus melalui master pelanggan/pemasok')
   return
@@ -913,18 +912,28 @@ def opening_balance(s,u,x,amount,qty=ZERO,unit_cost=ZERO,warehouse_id=0):
  if x.kind=='item':amount=dec(qty*unit_cost)
  number=f'OPEN-{x.kind.upper()}-{x.id}'
  old=s.query(Document).filter_by(company_id=u.company_id,number=number).first()
+ opening_date=old.date if old else c.cutoff_date
+ if old and old.kind!='opening':raise HTTPException(409,'Nomor saldo awal telah digunakan oleh transaksi lain')
+ # Saving unchanged opening values should never rewrite history.
  if old:
-  if old.kind!='opening':raise HTTPException(409,'Nomor saldo awal telah digunakan oleh transaksi lain')
-  if x.kind=='item':
-   later=s.query(Stock).filter(Stock.company_id==u.company_id,Stock.item_id==x.id,Stock.doc_id!=old.id).first()
-   if later:raise HTTPException(400,'Stok barang sudah bergerak; saldo awal tidak dapat diubah')
+  previous=json.loads(old.payload or '{}')
+  if (dec(previous.get('amount',0))==amount and D(str(previous.get('qty',0)))==D(qty)
+      and D(str(previous.get('unit_cost',0)))==D(unit_cost) and (old.warehouse_id or 0)==(warehouse_id if x.kind=='item' else 0)):
+   return
+ elif not amount and not qty:return
+ if c.locked_through and opening_date<=c.locked_through:raise HTTPException(400,'Saldo awal berada dalam periode terkunci')
+ if x.kind=='item':
+  later=s.query(Stock).filter(Stock.company_id==u.company_id,Stock.item_id==x.id)
+  if old:later=later.filter(Stock.doc_id!=old.id)
+  if later.first():raise HTTPException(400,'Barang sudah memiliki mutasi; gunakan penyesuaian persediaan untuk mengoreksi saldo awal')
+ if old:
   s.query(JournalParty).filter(JournalParty.journal_id.in_(s.query(Journal.id).filter_by(doc_id=old.id))).delete(synchronize_session=False)
   s.query(Journal).filter_by(doc_id=old.id).delete()
   s.query(Stock).filter_by(doc_id=old.id).delete()
   s.delete(old);s.flush()
  if not amount and not qty:return
  if x.kind=='item' and not warehouse_id:raise HTTPException(400,'Pilih gudang untuk saldo awal barang')
- doc=Document(company_id=u.company_id,kind='opening',number=number,date=c.cutoff_date,party_id=x.id if x.kind in ('customer','supplier') else None,warehouse_id=warehouse_id if x.kind=='item' else None,status='posted',memo=f'Saldo awal {x.kind}: {x.name}',payload=json.dumps({'master_id':x.id,'amount':str(amount),'qty':str(qty),'unit_cost':str(unit_cost)}))
+ doc=Document(company_id=u.company_id,kind='opening',number=number,date=opening_date,party_id=x.id if x.kind in ('customer','supplier') else None,warehouse_id=warehouse_id if x.kind=='item' else None,status='posted',memo=f'Saldo awal {x.kind}: {x.name}',payload=json.dumps({'master_id':x.id,'amount':str(amount),'qty':str(qty),'unit_cost':str(unit_cost)}))
  s.add(doc);s.flush()
  if x.kind=='coa':
   if account_type(x)=='equity' and (x.code=='3090' or system_code(x)=='3090'):raise HTTPException(400,'Opening Balance Equity tidak dapat diisi saldo awal langsung')
@@ -1057,10 +1066,8 @@ async def save_cutoff(req:Request,s=Depends(db)):
  u=user(req,s);authorize(s,u,'edit','settings/cutoff');f=await req.form();lock_company_ledger(s,u.company_id)
  value=transaction_date(f.get('cutoff_date'))
  c=s.get(Company,u.company_id)
- if c.cutoff_date and c.cutoff_date!=value:
-  if s.query(Document).filter_by(company_id=u.company_id,status='posted').first():raise HTTPException(400,'Tanggal mulai pakai tidak dapat diganti setelah ada transaksi tercatat atau saldo awal')
- if not c.cutoff_date and s.query(Document).filter(Document.company_id==u.company_id,Document.status=='posted',Document.date<value).first():raise HTTPException(400,'Ada transaksi tercatat sebelum tanggal tersebut; tanggal mulai pakai harus sebelum atau sama dengan tanggal transaksi tertua')
- c.cutoff_date=value;audit(s,u,'update','cutoff',c.id,value);s.commit();req.session['cutoff_saved']=True;return go('/settings/cutoff')
+ previous=c.cutoff_date or 'belum diatur'
+ c.cutoff_date=value;audit(s,u,'update','cutoff',c.id,previous+' → '+value);s.commit();req.session['cutoff_saved']=True;return go('/settings/cutoff')
 
 @app.get('/print-design')
 def print_design(req:Request,s=Depends(db)):
@@ -1321,7 +1328,7 @@ async def document_add(req:Request,kind:str,number:str=Form(...),date_value:str=
  if warehouse_id:master(s,u.company_id,'warehouse',warehouse_id)
  try:
   doc=Document(company_id=u.company_id,kind=kind,number=number,date=date_value,party_id=party_id or None,warehouse_id=warehouse_id or None,memo=memo[:1000],payload=json.dumps(p))
-  s.add(doc);s.flush();record_transaction(s,doc)
+  s.add(doc);s.flush();record_with_replay(s,u,doc)
   audit(s,u,'create','document',doc.id,doc.number)
   audit(s,u,'record','document',doc.id,doc.number)
   s.commit()
@@ -1329,42 +1336,123 @@ async def document_add(req:Request,kind:str,number:str=Form(...),date_value:str=
   s.rollback();raise
  req.session['transaction_saved']='Transaksi '+number+' berhasil disimpan dan tercatat.'
  return go('/documents/'+kind)
-def reverse_document_effects(s,u,x):
- """Safely remove a posted document's effects before editing/deleting it.
+STOCK_KINDS=('sale','purchase','sale_return','purchase_return','transfer','adjust')
+INVOICE_KINDS=('sale','purchase')
+def ledger_items(doc):
+ p=json.loads(doc.payload or '{}')
+ return {int(z.get('item_id') or 0) for z in p.get('items',[])} | ({int(p['item_id'])} if p.get('item_id') else set())
 
- Stock documents can only be reversed when they are the latest stock movement,
- because the inventory costing engine uses moving-average valuation.
- """
- if x.status!='posted':return
- if x.kind in ('sale','purchase'):
-  payment_kind='sale_receipt' if x.kind=='sale' else 'purchase_payment'
-  for payment in s.query(Document).filter_by(company_id=u.company_id,kind=payment_kind,status='posted').all():
-   if int(json.loads(payment.payload or '{}').get('invoice_id') or 0)==x.id:
-    raise HTTPException(400,'Faktur sudah memiliki pembayaran. Batalkan pembayaran terlebih dahulu sebelum mengubah faktur.')
- c=s.get(Company,u.company_id)
- if c.locked_through and x.date<=c.locked_through:
+def check_unlocked(s,doc):
+ c=s.get(Company,doc.company_id)
+ if c.locked_through and doc.date<=c.locked_through:
   raise HTTPException(400,'Periode sudah dikunci; transaksi tidak dapat diubah')
- for r in s.query(Document).filter_by(company_id=u.company_id,status='posted').all():
-  if r.id!=x.id and r.kind in ('sale_return','purchase_return'):
-   if int(json.loads(r.payload or '{}').get('source_id') or 0)==x.id:
-    raise HTTPException(400,'Transaksi sudah memiliki retur; batalkan retur terlebih dahulu')
- own_stocks=s.query(Stock).filter_by(company_id=u.company_id,doc_id=x.id).all()
- if own_stocks:
-  latest_id=s.query(func.max(Stock.id)).filter_by(company_id=u.company_id).scalar()
-  if latest_id and latest_id>max(row.id for row in own_stocks):
-   raise HTTPException(400,'Ada mutasi stok setelah transaksi ini; ubah/hapus transaksi stok terbaru terlebih dahulu')
-  # Do not let stock reversals leave any warehouse with negative quantities.
-  keys={(row.item_id,row.warehouse_id) for row in own_stocks}
-  for item_id,warehouse_id in keys:
-   current,_=balances(s,u.company_id,item_id,warehouse_id)
-   reversing=sum((D(row.qty) for row in own_stocks if row.item_id==item_id and row.warehouse_id==warehouse_id),D(0))
-   if current-reversing<0:
-    raise HTTPException(400,'Tidak bisa mengubah transaksi: stok gudang menjadi negatif')
- journal_ids=[row.id for row in s.query(Journal.id).filter_by(company_id=u.company_id,doc_id=x.id).all()]
- if journal_ids:s.query(JournalParty).filter(JournalParty.company_id==u.company_id,JournalParty.journal_id.in_(journal_ids)).delete(synchronize_session=False)
- s.query(Journal).filter_by(company_id=u.company_id,doc_id=x.id).delete(synchronize_session=False)
- s.query(Stock).filter_by(company_id=u.company_id,doc_id=x.id).delete(synchronize_session=False)
+
+def clear_document_effects(s,x):
+ """Remove generated data in the current transaction only."""
+ ids=[r.id for r in s.query(Journal.id).filter_by(company_id=x.company_id,doc_id=x.id)]
+ if ids:s.query(JournalParty).filter(JournalParty.company_id==x.company_id,JournalParty.journal_id.in_(ids)).delete(synchronize_session=False)
+ s.query(Journal).filter_by(company_id=x.company_id,doc_id=x.id).delete(synchronize_session=False)
+ s.query(Stock).filter_by(company_id=x.company_id,doc_id=x.id).delete(synchronize_session=False)
  x.status='draft';s.flush()
+
+def linked_documents(s,invoice):
+ kinds=('sale_receipt','sale_return') if invoice.kind=='sale' else ('purchase_payment','purchase_return')
+ return [d for d in s.query(Document).filter(Document.company_id==invoice.company_id,Document.status=='posted',Document.kind.in_(kinds))
+         if int(json.loads(d.payload or '{}').get('invoice_id' if d.kind==kinds[0] else 'source_id') or 0)==invoice.id]
+
+def check_invoice_links(s,invoice):
+ """Retain payment/return documents, but never create inconsistent allocations."""
+ p=json.loads(invoice.payload or '{}');total=dec(p.get('amount',0));allocated=ZERO
+ default='1100' if invoice.kind=='sale' else '2000'
+ account=account_for(s,invoice.company_id,p.get('control_account') or default).id
+ for d in linked_documents(s,invoice):
+  dp=json.loads(d.payload or '{}')
+  if d.party_id!=invoice.party_id or d.date<invoice.date:
+   raise HTTPException(400,'Faktur '+invoice.number+' tidak sesuai pelanggan/pemasok atau tanggal transaksi terkait. Periksa '+d.number+'.')
+  if account_for(s,invoice.company_id,dp.get('control_account') or default).id!=account:
+   raise HTTPException(400,'Akun piutang/hutang faktur tidak sama dengan transaksi '+d.number+'.')
+  if p.get('pay_cash') and d.kind in ('sale_receipt','purchase_payment'):
+   raise HTTPException(400,'Faktur '+invoice.number+' sudah memiliki pembayaran terpisah.')
+  allocated+=dec(dp.get('amount',0))
+ if allocated>total:
+  raise HTTPException(400,'Nilai faktur '+invoice.number+' lebih kecil dari pembayaran dan retur yang sudah tercatat.')
+
+def journal_profile(s,d):
+ result={}
+ for j in s.query(Journal).filter_by(company_id=d.company_id,doc_id=d.id):
+  key=(j.account_id, 'dr' if j.debit else 'cr')
+  result[key]=result.get(key,ZERO)+D(j.debit or j.credit or 0)
+ return result
+
+def stock_profile(s,d):
+ # Warehouse and quantities of later documents cannot silently change during costing.
+ return sorted((x.item_id,x.warehouse_id,D(x.qty)) for x in s.query(Stock).filter_by(company_id=d.company_id,doc_id=d.id))
+
+def verify_replay_profile(s,d,before,after):
+ """For old documents never silently replace unrelated ledger allocations with current master data."""
+ if before==after:return
+ if d.kind=='transfer':
+  allowed=set()
+ elif d.kind=='purchase':
+  allowed=set()
+ elif d.kind in ('sale','sale_return'):
+  allowed={a.id for a in s.query(Master).filter_by(company_id=d.company_id,kind='coa') if account_type(a) in ('asset','cogs')}
+ elif d.kind=='purchase_return':
+  allowed={a.id for a in s.query(Master).filter_by(company_id=d.company_id,kind='coa') if (account_type(a)=='asset' and system_code(a)!='1150') or system_code(a)=='1201'}
+ else:
+  p=json.loads(d.payload or '{}')
+  allowed={account_for(s,d.company_id,p.get('adjustment_account') or '1201').id}
+  allowed.update(a.id for a in s.query(Master).filter_by(company_id=d.company_id,kind='coa') if account_type(a)=='asset')
+ # The only permissible numerical changes are inventory-cost entries. Existing nonzero
+ # cost allocations must keep their accounts (a new/vanishing zero-cost entry is allowed).
+ if any(before.get(k,ZERO)!=after.get(k,ZERO) for k in set(before)|set(after) if k[0] not in allowed):
+  raise HTTPException(400,'Perhitungan ulang '+d.number+' menemukan perubahan akun atau nominal selain HPP. Periksa COA master barang terlebih dahulu.')
+ fixed_cost_accounts=allowed-{a.id for a in s.query(Master).filter_by(company_id=d.company_id,kind='coa') if d.kind=='purchase_return' and system_code(a)=='1201'}
+ for side in ('dr','cr'):
+  old={k[0] for k in before if k[0] in fixed_cost_accounts and k[1]==side}
+  new={k[0] for k in after if k[0] in fixed_cost_accounts and k[1]==side}
+  if old and new and old!=new:
+   raise HTTPException(400,'Pemetaan COA persediaan/HPP '+d.number+' berubah. Periksa akun barang sebelum koreksi.')
+
+def record_with_replay(s,u,doc,old_date=None,old_items=None,deleting=False):
+ """Recalculate affected stock documents in chronological order, in one DB transaction.
+ The caller already holds the company lock. Existing drafts are never included.
+ """
+ if doc.kind not in STOCK_KINDS:
+  if not deleting:record_transaction(s,doc)
+  return
+ start=min(doc.date,old_date or doc.date)
+ affected=set(old_items or ())|ledger_items(doc)
+ affected.discard(0)
+ replays=[];profiles={}
+ candidates=s.query(Document).filter(Document.company_id==doc.company_id,Document.status=='posted',Document.kind.in_(STOCK_KINDS),Document.date>=start,Document.id!=doc.id).order_by(Document.date,Document.id).all()
+ # Expand dependencies forward whenever a multi-item document shares an affected item.
+ # Include related returns even when the original invoice contains only services.
+ nodes=[ReplayNode(d.id,d.date,frozenset(ledger_items(d)),int(json.loads(d.payload or '{}').get('source_id') or 0) if d.kind.endswith('return') else 0) for d in candidates]
+ selected=set(plan_replay(nodes,affected,doc.id))
+ for candidate in candidates:
+  if candidate.id in selected:
+   check_unlocked(s,candidate)
+   replays.append(candidate);profiles[candidate.id]=(journal_profile(s,candidate),stock_profile(s,candidate))
+ for candidate in replays:clear_document_effects(s,candidate)
+ sequence=sorted(replays+([] if deleting else [doc]),key=lambda d:(d.date,d.id))
+ invoices=set()
+ for current in sequence:
+  try:
+   record_transaction(s,current)
+   if current.id in profiles:
+    previous_journal,previous_stock=profiles[current.id]
+    if previous_stock!=stock_profile(s,current):raise HTTPException(400,'Tipe barang atau konfigurasi gudang berubah; periksa data master.')
+    verify_replay_profile(s,current,previous_journal,journal_profile(s,current))
+    audit(s,u,'recalculate','document',current.id,current.number+' · koreksi '+doc.number)
+   if current.kind in INVOICE_KINDS:invoices.add(current.id)
+   elif current.kind.endswith('return'):
+    invoices.add(int(json.loads(current.payload or '{}').get('source_id') or 0))
+  except HTTPException as exc:
+   raise HTTPException(exc.status_code,'Perhitungan ulang '+current.number+' gagal: '+str(exc.detail)+'. Perubahan dibatalkan.') from exc
+ for invoice_id in invoices:
+  invoice=owned(s,Document,invoice_id,doc.company_id)
+  check_invoice_links(s,invoice)
 
 @app.post('/documents/{kind}/{did}/reopen')
 def legacy_reopen(req:Request,kind:str,did:int,s=Depends(db)):
@@ -1383,19 +1471,21 @@ async def document_edit(req:Request,kind:str,did:int,number:str=Form(...),date_v
  if date_value[:7]!=x.date[:7]:enforce_document_limit(s,u.company_id,kind,date_value,exclude_id=x.id)
  if kind in ('sale','purchase','sale_return','purchase_return','sale_receipt','purchase_payment') and not party_id:raise HTTPException(400,'Pilih pelanggan/pemasok')
  try:
-  # Remove old effects only within this transaction. Rollback restores the original if any check fails.
-  # For payments the reversal must precede outstanding validation so the old allocation is available.
-  reverse_document_effects(s,u,x)
+  old_date=x.date;old_items=ledger_items(x)
+  if x.status=='posted':
+   check_unlocked(s,x)
+   clear_document_effects(s,x)
+  # Removing the old allocation before parsing payment fields lets fully-paid invoices be edited.
   p=await form_payload(req,s,u.company_id,kind,warehouse_id)
   if party_id:master(s,u.company_id,'customer' if kind in ('sale','sale_receipt','sale_return') else 'supplier' if kind in ('purchase','purchase_payment','purchase_return') else 'customer',party_id)
   if warehouse_id:master(s,u.company_id,'warehouse',warehouse_id)
   x.number=number;x.date=date_value;x.party_id=party_id or None;x.warehouse_id=warehouse_id or None;x.memo=memo[:1000];x.payload=json.dumps(p)
-  record_transaction(s,x)
+  record_with_replay(s,u,x,old_date,old_items)
   audit(s,u,'edit','document',x.id,x.number);audit(s,u,'record','document',x.id,x.number)
   s.commit()
  except Exception:
   s.rollback();raise
- req.session['transaction_saved']='Perubahan '+number+' berhasil disimpan dan jurnal/mutasi diperbarui.'
+ req.session['transaction_saved']='Perubahan '+number+' berhasil disimpan. Jurnal, stok, dan HPP terkait telah diperbarui sesuai kebutuhan.'
  return go('/documents/'+kind+'?view=list#transaction-list')
 @app.post('/documents/{kind}/{did}/delete')
 def document_delete(req:Request,kind:str,did:int,s=Depends(db)):
@@ -1405,7 +1495,11 @@ def document_delete(req:Request,kind:str,did:int,s=Depends(db)):
  x=owned(s,Document,did,u.company_id)
  if x.kind!=kind:raise HTTPException(404)
  try:
-  reverse_document_effects(s,u,x)
+  if x.status=='posted':
+   check_unlocked(s,x)
+   if x.kind in INVOICE_KINDS and linked_documents(s,x):raise HTTPException(400,'Faktur masih memiliki pembayaran atau retur. Hapus transaksi terkait terlebih dahulu.')
+   clear_document_effects(s,x)
+   record_with_replay(s,u,x,deleting=True)
   audit(s,u,'delete','document',x.id,x.number)
   s.delete(x);s.commit()
  except:s.rollback();raise
