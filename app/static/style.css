@@ -91,3 +91,8 @@ tr[hidden]{display:none!important}
 .permission-matrix td{width:75px}.permission-matrix td,.permission-matrix th{vertical-align:middle}
 .permission-matrix input[type=checkbox]{cursor:pointer}.permission-matrix input[disabled]{cursor:default;opacity:.55}
 @media(max-width:560px){.plan-details{grid-template-columns:1fr}.plan-heading h2{font-size:1.15rem}.role-heading{align-items:stretch}.role-picker{width:100%}}
+
+/* v2.8: show all digits comfortably in editable money and quantity cells. */
+input.localized-number{font-variant-numeric:tabular-nums;text-align:right}
+.item-table input[data-numeric-kind="money"]{min-width:128px}
+.item-table input[data-numeric-kind="qty"]{min-width:90px}

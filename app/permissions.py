@@ -5,7 +5,7 @@ are consulted only if that module/action has no new explicit rule.
 """
 from datetime import date, datetime, timezone, timedelta
 
-APP_VERSION = '2.7.0'
+APP_VERSION = '2.8.0'
 PRO_PRICE_IDR = 388000
 PRO_PRICE_LABEL = 'Rp'+f'{PRO_PRICE_IDR:,}'.replace(',','.')
 ROLES = {

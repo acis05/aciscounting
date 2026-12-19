@@ -41,3 +41,15 @@ def numeric(value, places=2):
 def line_warehouse(line, doc_warehouse=0):
     """Old payloads use the document warehouse; new payloads may override per line."""
     return int(line.get('warehouse_id') or 0) or int(doc_warehouse or 0)
+
+def format_quantity(value):
+    """Indonesian qty display, no grouping or insignificant decimal zeros."""
+    try:
+        n=Decimal(str(value if value is not None and value!='' else 0))
+        if not n.is_finite():raise ValueError()
+        if not n:return '0'
+        text=format(n,'f')
+        if '.' in text:text=text.rstrip('0').rstrip('.')
+        return text.replace('.',',')
+    except (InvalidOperation, ValueError, TypeError):
+        return str(value)

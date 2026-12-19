@@ -1,3 +1,7 @@
+# aciscounting.id v2.8.0 — Format Qty dan Nominal Indonesia
+
+**Versi terbaru:** lihat [README_UPDATE_v2.8.md](README_UPDATE_v2.8.md). Qty bulat tidak menampilkan desimal kosong, qty pecahan tetap dapat diisi hingga empat desimal. Kolom nominal menampilkan pemisah ribuan otomatis dan mengirim nilai numerik kanonik ke server. Seluruh fitur v2.7 dan harga PRO Rp388.000/tahun tetap berlaku. Bagian berikut adalah riwayat versi.
+
 # aciscounting.id v2.7.0 — Edit Faktur Historis & Tanggal Mulai Pakai Fleksibel
 
 **Versi terbaru:** lihat [README_UPDATE_v2.7.md](README_UPDATE_v2.7.md). Faktur historis dapat diedit, termasuk tanggal, dengan penghitungan ulang otomatis persediaan dan HPP. Tanggal mulai pakai dapat diubah tanpa memindahkan data lama. Auto posting, harga PRO Rp388.000/tahun, dan CRUD tetap berlaku. Dokumen di bawah adalah riwayat versi.

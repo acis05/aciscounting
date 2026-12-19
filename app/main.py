@@ -10,7 +10,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from sqlalchemy import create_engine, Column, Integer, String, ForeignKey, DateTime, Numeric, Text, Boolean, UniqueConstraint, func, or_
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.exc import IntegrityError
-from app.validation import COA_LABELS, iso_date, numeric, line_warehouse
+from app.validation import COA_LABELS, iso_date, numeric, line_warehouse, format_quantity
 from app.replay import ReplayNode, plan_replay
 from app.permissions import APP_VERSION, PRO_PRICE_LABEL, ROLES, MODULES, ACTIONS, doc_module, is_allowed, role_matrix, matrix_from_form, subscription_info, business_today
 from argon2 import PasswordHasher
@@ -78,7 +78,7 @@ with engine.begin() as connection:
   connection.execute(sqltext("ALTER TABLE print_templates ADD COLUMN settings TEXT DEFAULT '{}'"))
 app=FastAPI(title='aciscounting.id',version=APP_VERSION)
 app.add_middleware(SessionMiddleware,secret_key=os.getenv('SECRET_KEY','DEV_ONLY_CHANGE_THIS_SECRET'),https_only=os.getenv('COOKIE_SECURE','false').lower()=='true',same_site='lax')
-ROOT=os.path.dirname(__file__);tplfilter=lambda v: json.loads(v or '{}');app.mount('/static',StaticFiles(directory=ROOT+'/static'),name='static');tpl=Jinja2Templates(directory=ROOT+'/templates');tpl.env.filters['from_json']=tplfilter
+ROOT=os.path.dirname(__file__);tplfilter=lambda v: json.loads(v or '{}');app.mount('/static',StaticFiles(directory=ROOT+'/static'),name='static');tpl=Jinja2Templates(directory=ROOT+'/templates');tpl.env.filters['from_json']=tplfilter;tpl.env.filters['qtyfmt']=format_quantity;tpl.env.filters['decimal_amount']=dec
 @app.exception_handler(HTTPException)
 async def friendly_error(req:Request,exc:HTTPException):
  if req.url.path.startswith('/health') or 'application/json' in req.headers.get('accept',''):
@@ -1000,8 +1000,8 @@ async def master_add(req:Request,kind:str,code:str=Form(...),name:str=Form(...),
  enforce_master_limit(s,u.company_id,kind)
  x=Master(company_id=u.company_id,kind=kind,code=code.strip()[:60],name=name.strip()[:180],extra=json.dumps(data));s.add(x);s.flush()
  f=await req.form()
- if kind in ('coa','customer','supplier','item') and (dec(f.get('opening_balance') or 0) or dec(f.get('opening_qty') or 0)):
-  opening_balance(s,u,x,dec(f.get('opening_balance') or 0),dec(f.get('opening_qty') or 0),dec(f.get('opening_unit_cost') or 0),int(f.get('opening_warehouse') or 0))
+ if kind in ('coa','customer','supplier','item') and (dec(f.get('opening_balance') or 0) or quantity_value(f.get('opening_qty') or 0)):
+  opening_balance(s,u,x,dec(f.get('opening_balance') or 0),quantity_value(f.get('opening_qty') or 0),dec(f.get('opening_unit_cost') or 0),int(f.get('opening_warehouse') or 0))
  audit(s,u,'create',kind,x.id,x.code);s.commit();return go('/masters/'+kind)
 @app.post('/masters/{kind}/{mid}/edit')
 async def master_edit(req:Request,kind:str,mid:int,code:str=Form(...),name:str=Form(...),extra:str=Form('{}'),s=Depends(db)):
@@ -1020,7 +1020,7 @@ async def master_edit(req:Request,kind:str,mid:int,code:str=Form(...),name:str=F
  x.code=code.strip()[:60];x.name=name.strip()[:180];x.extra=json.dumps(data)
  f=await req.form()
  if kind in ('coa','customer','supplier','item') and ('opening_balance' in f or (kind=='item' and 'opening_qty' in f)):
-  opening_balance(s,u,x,dec(f.get('opening_balance') or 0),dec(f.get('opening_qty') or 0),dec(f.get('opening_unit_cost') or 0),int(f.get('opening_warehouse') or 0))
+  opening_balance(s,u,x,dec(f.get('opening_balance') or 0),quantity_value(f.get('opening_qty') or 0),dec(f.get('opening_unit_cost') or 0),int(f.get('opening_warehouse') or 0))
  audit(s,u,'edit',kind,x.id,x.code);s.commit();return go('/masters/'+kind)
 @app.post('/masters/{kind}/{mid}/delete')
 def master_delete(req:Request,kind:str,mid:int,s=Depends(db)):
@@ -1223,7 +1223,7 @@ def documents(req:Request,kind:str,view:str='',s=Depends(db)):
    if balance>0 or inv.id in invoice_ids:
     code=json.loads(inv.payload or '{}').get('control_account') or ('1100' if kind=='sale_receipt' else '2000')
     control=account_for(s,u.company_id,code).code
-    invoice_choices.append({'id':inv.id,'party_id':inv.party_id,'number':inv.number,'remaining':float(balance),'control':control})
+    invoice_choices.append({'id':inv.id,'party_id':inv.party_id,'number':inv.number,'remaining':balance,'control':control})
  return page(req,s,KINDS[kind],kind=kind,items=items,lists=lists,invoice_choices=invoice_choices,kind_label=KINDS[kind],list_only=(view=='list'),invoice_sources=s.query(Document).filter_by(company_id=u.company_id,kind=('sale' if kind=='sale_return' else 'purchase'),status='posted').all() if writable and kind in ('sale_return','purchase_return') else [],doc_details=details,imported_count=req.query_params.get('imported',''),transaction_saved=req.session.pop('transaction_saved',None))
 def unique_document_number(s,cid,number,exclude_id=None):
  number=str(number or '').strip()
@@ -1555,7 +1555,7 @@ def print_sale(req:Request,did:int,print_type:str,s=Depends(db)):
   subtotal+=base;tax+=vat
   name=item.name[:42]
   txt(margin,y,str(idx),9);txt(margin+32,y,name,9)
-  if show('show_qty'):txt(margin+290,y,str(q.normalize()),9)
+  if show('show_qty'):txt(margin+290,y,format_quantity(q),9)
   if print_type=='invoice' and show('show_price'):txt(margin+350,y,f'{price:,.0f}',9)
   if print_type=='invoice' and show('show_total'):txt(margin+440,y,f'{base:,.0f}',9)
   y-=15
@@ -1679,18 +1679,21 @@ def report(req:Request,name:str,format:str='html',start:str='',end:str='',accoun
   for a in s.query(Master).filter_by(company_id=cid,kind='asset'):
    e=json.loads(a.extra or '{}');cost=dec(e.get('cost',0));res=dec(e.get('residual',0));life=int(e.get('months',1) or 1);data.append([a.code,a.name,float(cost),float(res),life,float(max(ZERO,(cost-res)/life))])
  else:raise HTTPException(404,'Laporan tidak ditemukan')
+ quantity_columns={4,5,6,7} if name=='stock' else {3,5,7,9} if name=='valuation' else set()
  if format=='xlsx':
   wb=Workbook();ws=wb.active;ws.title='Laporan';ws.append(heads)
   for r in data:ws.append(r)
   for row in ws.iter_rows(min_row=2):
    for cell in row:
-    if isinstance(cell.value,(int,float)):cell.number_format='#,##0.00'
+    if isinstance(cell.value,(int,float)):
+     if cell.column in quantity_columns:cell.number_format='0' if float(cell.value).is_integer() else '0.####'
+     else:cell.number_format='#,##0.00'
   out=io.BytesIO();wb.save(out);out.seek(0);return StreamingResponse(out,media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':f'attachment; filename="{name}.xlsx"'})
  if format=='pdf':
   out=io.BytesIO();p=Canvas(out,pagesize=A4);y=800;p.setFont('Helvetica-Bold',15);p.drawString(35,y,'Laporan '+name);y-=30;p.setFont('Helvetica',8)
   for r in [heads]+data:
    if y<45:p.showPage();y=800;p.setFont('Helvetica',8)
-   p.drawString(35,y,' | '.join((f'{v:,.2f}'.replace(',','_').replace('.',',').replace('_','.') if isinstance(v,(int,float)) else str(v))[:30] for v in r)[:115]);y-=15
+   p.drawString(35,y,' | '.join((format_quantity(v) if i in quantity_columns else f'{v:,.2f}'.replace(',','_').replace('.',',').replace('_','.') if isinstance(v,(int,float)) else str(v))[:30] for i,v in enumerate(r,1))[:115]);y-=15
   p.save();out.seek(0);return StreamingResponse(out,media_type='application/pdf',headers={'Content-Disposition':f'attachment; filename="{name}.pdf"'})
  return page(req,s,{'stock':'Laporan Mutasi Stok Barang','valuation':'Laporan Valuasi Persediaan'}.get(name,'Laporan '+name),report_name=name,heads=heads,rows=data,report_start=start,report_end=end)
 @app.get('/settings-page')

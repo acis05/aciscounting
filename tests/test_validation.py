@@ -1,7 +1,7 @@
 import unittest
 from datetime import date, datetime
 from decimal import Decimal
-from app.validation import iso_date, numeric, line_warehouse, COA_LABELS
+from app.validation import iso_date, numeric, line_warehouse, COA_LABELS, format_quantity
 
 class ValidationTests(unittest.TestCase):
     def test_dates(self):
@@ -20,6 +20,11 @@ class ValidationTests(unittest.TestCase):
         for value in ['NaN','Infinity','-Infinity','abc','10000000000000000']:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 numeric(value)
+
+    def test_quantity_display(self):
+        for value,expected in [('9.0000','9'),('9.2500','9,25'),('1000.0000','1000'),('1E+3','1000'),('0.0001','0,0001'),('-0.0000','0'),('-12.1250','-12,125'),(Decimal('12.0000'),'12'),(None,'0')]:
+            with self.subTest(value=value):
+                self.assertEqual(format_quantity(value),expected)
 
     def test_old_and_new_warehouses(self):
         self.assertEqual(line_warehouse({}, 3), 3)

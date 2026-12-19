@@ -1,9 +1,12 @@
-/* v2.4: date entry, searchable lists, multi-warehouse invoices and journal/cash drafts. */
+/* v2.8: searchable forms, multi-warehouse invoices and localized numeric entry. */
 (() => {
   'use strict';
-  const money = n => 'Rp ' + Number(n || 0).toLocaleString('id-ID', {minimumFractionDigits: 2, maximumFractionDigits: 2});
   const num = v => Number(v) || 0;
-  const cents = n => Math.round((n + Number.EPSILON) * 100) / 100;
+  const N = window.AcisNumbers;
+  // Static amount fields must be enhanced before any totals are calculated.
+  document.querySelectorAll('input[type=number][name]').forEach(N.enhance);
+  const money=N.money;
+  const min=(a,b)=>a<b?a:b,max=(a,b)=>a>b?a:b;
 
   // Native date picker plus free typing. Server stores canonical ISO dates.
   function dateISO(value) {
@@ -103,7 +106,7 @@
     return input;
   }
   function appendCell(row, node) {
-    const td=row.insertCell();td.append(node);return td;
+    const td=row.insertCell();td.append(node);if(node.tagName==='INPUT'&&node.type==='number')N.enhance(node);return td;
   }
   function kindOf(form) {return new URL(form.action,location.href).pathname.split('/')[2];}
   function updateParty(row, saved) {
@@ -131,8 +134,8 @@
       a.addEventListener('change',()=>updateParty(tr,0));
       party.addEventListener('change',()=>updateParty(tr,party.value));
       for(const input of [dr,cr]) input.addEventListener('input',()=>{
-        const both=num(dr.value)>0&&num(cr.value)>0;
-        dr.setCustomValidity(both?'Isi debit atau kredit saja.':'');cr.setCustomValidity(both?'Isi debit atau kredit saja.':'');
+        const both=N.readNumber(dr)>0&&N.readNumber(cr)>0;
+        N.setExtraValidity(dr,both?'Isi debit atau kredit saja.':'');N.setExtraValidity(cr,both?'Isi debit atau kredit saja.':'');
       });
     } else {
       const item=select('item_id[]',opts.items,'id',data.item_id);item.required=true;
@@ -144,10 +147,10 @@
       // Old payload stores PPN as decimal string, e.g. "11.00".
       tax.value=String(num(data.tax_rate));
       [item,wh,qty,price,discount,tax].forEach(node=>appendCell(tr,node));
-      const total=tr.insertCell();total.className='line-total';total.textContent=money(0);
+      const total=tr.insertCell();total.className='line-total';total.textContent=money(0n);
       item.addEventListener('change',()=>{
         const info=opts.items.find(x=>String(x.id)===item.value);
-        if(info && kindOf(form)==='sale')price.value=info.sale_price||0;
+        if(info && kindOf(form)==='sale')N.setValue(price,info.sale_price||0);
         calc(form);
       });
     }
@@ -157,23 +160,23 @@
   }
   function calc(form) {
     if(kindOf(form)==='journal'){
-      let dr=0,cr=0;
-      form.querySelectorAll('.line-body tr').forEach(tr=>{dr+=num(tr.querySelector('[name="debit[]"]').value);cr+=num(tr.querySelector('[name="credit[]"]').value);});
+      let dr=0n,cr=0n;
+      form.querySelectorAll('.line-body tr').forEach(tr=>{dr+=N.scaled(tr.querySelector('[name="debit[]"]'));cr+=N.scaled(tr.querySelector('[name="credit[]"]'));});
       const total=form.querySelector('.journal-total');
       if(total)total.textContent='Debit: '+money(dr)+' · Kredit: '+money(cr)+' · Selisih: '+money(dr-cr);
       return;
     }
     const rows=[...form.querySelectorAll('.line-body tr')].map(row=>{
-      const v=name=>num(row.querySelector('[name="'+name+'[]"]')?.value);
-      const base=cents(v('qty')*v('price'))-v('discount');
-      return {row,base:Math.max(0,base),rate:v('tax_rate')};
+      const v=(name,places=2)=>N.scaled(row.querySelector('[name="'+name+'[]"]'),places);
+      const base=N.roundDiv(v('qty',4)*v('price'),10000n)-v('discount');
+      return {row,base:max(0n,base),rate:v('tax_rate',0)};
     });
-    const eligible=rows.reduce((n,r)=>n+r.base,0), disc=num(form.querySelector('[name=invoice_discount]')?.value);
-    let remaining=Math.min(eligible,Math.max(0,disc)),total=0;
+    const eligible=rows.reduce((n,r)=>n+r.base,0n),disc=N.scaled(form.querySelector('[name=invoice_discount]'));
+    let remaining=min(eligible,max(0n,disc)),total=0n;
     rows.forEach((r,i)=>{
-      const allocated=i===rows.length-1?remaining:Math.min(remaining,eligible?cents(Math.max(0,disc)*r.base/eligible):0);
-      remaining=cents(remaining-allocated);
-      const net=Math.max(0,cents(r.base-allocated)), value=cents(net+cents(net*r.rate/100));
+      const allocated=i===rows.length-1?remaining:min(remaining,eligible?N.roundDiv(max(0n,disc)*r.base,eligible):0n);
+      remaining-=allocated;
+      const net=max(0n,r.base-allocated),value=net+N.roundDiv(net*r.rate,100n);
       total+=value; r.row.querySelector('.line-total').textContent=money(value);
     });
     const grand=form.querySelector('.grand-total');if(grand)grand.textContent=money(total);
@@ -208,15 +211,15 @@
     const lines=box.querySelector('.counter-lines'), template=lines.querySelector('.counter-row')?.cloneNode(true);
     const update=()=>{
       const total=lines.querySelectorAll('[name="counter_amount[]"]');
-      const sum=cents([...total].reduce((n,x)=>n+num(x.value),0));
+      const sum=[...total].reduce((n,x)=>n+N.scaled(x),0n);
       box.querySelector('.counter-total').textContent=money(sum);
       const main=box.closest('form')?.querySelector('[name=amount]');
-      if(main){main.readOnly=true;main.value=sum.toFixed(2);}
+      if(main){main.readOnly=true;N.setValue(main,N.scaledString(sum));}
     };
     box.querySelector('.counter-add')?.addEventListener('click',()=>{
       if(!template || lines.children.length>=100)return;
       const copy=template.cloneNode(true);copy.querySelector('[name="counter_amount[]"]').value='';
-      lines.append(copy);copy.querySelectorAll('select').forEach(searchable);update();
+      lines.append(copy);copy.querySelectorAll('input[name]').forEach(N.enhance);copy.querySelectorAll('select').forEach(searchable);update();
     });
     lines.addEventListener('click',e=>{
       if(e.target.closest('.counter-remove')&&lines.querySelectorAll('.counter-row').length>1){e.target.closest('.counter-row').remove();update();}
@@ -235,10 +238,10 @@
     const sync=(setAmount)=>{
       const opt=select.selectedOptions[0];
       if(!opt?.value)return;
-      if(setAmount&&amount)amount.value=Number(opt.dataset.remaining).toFixed(2);
+      if(setAmount&&amount)N.setValue(amount,opt.dataset.remaining);
       if(control&&opt.dataset.control){control.value=opt.dataset.control;refreshSearch(control);}
     };
-    party?.addEventListener('change',()=>{filter();if(amount)amount.value='';});
+    party?.addEventListener('change',()=>{filter();if(amount)N.setValue(amount,'');});
     select.addEventListener('change',()=>sync(true));filter();sync(false);
   });
   document.querySelectorAll('select').forEach(searchable);

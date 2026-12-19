@@ -279,6 +279,21 @@ class TransactionsTests(unittest.TestCase):
         with Session() as db:
             self.assertEqual(json.loads(db.get(Document,purchase).payload)['amount'],'800000.00')
 
+    def test_fractional_qty_and_long_amount_are_preserved(self):
+        # Browser submits locale-formatted fields as canonical decimal strings.
+        fields={**self.lines('purchase'),'qty[]':['9.1250','0.0001'],'price[]':['1250000.50','2500000.25']}
+        did=self.save('purchase','NUMERIC-FORM',fields)
+        with Session() as db:
+            doc=db.get(Document,did)
+            items=json.loads(doc.payload)['items']
+            from decimal import Decimal
+            self.assertEqual(Decimal(items[0]['qty']),Decimal('9.1250'))
+            self.assertEqual(Decimal(items[1]['qty']),Decimal('0.0001'))
+            self.assertEqual(Decimal(items[0]['price']),Decimal('1250000.50'))
+        html=self.client.get('/documents/purchase').text
+        self.assertIn('9,125 ×',html)
+        self.assertIn('0,0001 ×',html)
+
 
 if __name__=='__main__':
     unittest.main()
