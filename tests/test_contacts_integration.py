@@ -32,7 +32,9 @@ class ContactsIntegrationTests(unittest.TestCase):
             u=s.query(User).filter_by(email=self.fields['email']).one();uid=u.id
             self.assertEqual(u.whatsapp,'+6281234567890')
             self.assertEqual(s.get(Company,u.company_id).plan,'free')
-        self.assertEqual(self.client.get('/platform-admin/contacts').status_code,403)
+        denied=self.client.get('/platform-admin/contacts',follow_redirects=False)
+        self.assertEqual(denied.status_code,303)
+        self.assertEqual(denied.headers['location'],'/platform-admin/login?expired=1')
         self.assertEqual(self.client.post(f'/platform-admin/user/{uid}/whatsapp',data={'csrf':'x','whatsapp':'081299999999'}).status_code,403)
         self.assertIn('value="+6281234567890"',self.client.get('/settings/upgrade').text)
         admin=self.admin()

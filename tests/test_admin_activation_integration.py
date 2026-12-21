@@ -1,0 +1,80 @@
+"""Real isolated SQLite + real signed cookies; requires server deps + httpx."""
+import os,re,unittest,uuid
+from unittest.mock import patch
+import test_transactions as fixture
+from test_transactions import TestClient, app, Session, Company
+from app.admin_sessions import ADMIN_COOKIE, activation_state
+from app.permissions import business_today
+from app.billing import subscription_period
+
+class AdminActivationIntegrationTests(unittest.TestCase):
+    setUp=fixture.TransactionsTests.setUp
+
+    def configure_admin(self):
+        ctx=patch.dict(os.environ,{'ADMIN_EMAIL':'admin@example.com','ADMIN_PASSWORD':'TestAdminSecret!2026','ADMIN_PASSWORD_HASH':''})
+        ctx.start();self.addCleanup(ctx.stop)
+
+    def login_admin(self,client):
+        response=client.post('/platform-admin/login',data={'email':'admin@example.com','password':'TestAdminSecret!2026'},follow_redirects=False)
+        self.assertEqual(response.status_code,303,response.text)
+        self.assertEqual(response.headers['location'],'/platform-admin')
+        self.assertIn(ADMIN_COOKIE+'=',response.headers['set-cookie'])
+        self.assertNotIn('session=',response.headers['set-cookie'])
+        return response
+
+    def test_same_browser_can_activate_both_packages_and_keep_customer_session(self):
+        self.configure_admin()
+        with Session.begin() as s:
+            c=s.get(Company,self.cid);c.plan='free';c.pro_until=''
+        self.assertEqual(self.client.get('/settings/plan').status_code,200)
+        self.login_admin(self.client) # same cookie jar, no separate test client
+        self.assertEqual(self.client.get('/settings/plan').status_code,200)
+        self.assertEqual(self.client.get('/platform-admin').status_code,200)
+        self.assertNotIn('set-cookie',self.client.get('/platform-admin/billing/count').headers)
+        html=self.client.get('/platform-admin').text
+        token=re.search(r'name="csrf" value="([^"]+)"',html).group(1)
+        for cycle in ('monthly','annual'):
+            with Session() as s:
+                c=s.get(Company,self.cid);snapshot=activation_state(c)
+                expected=subscription_period(c.plan,c.pro_until,business_today(),cycle)[1].isoformat()
+            payload={'csrf':token,'expected_state':snapshot,'billing_cycle':cycle}
+            r=self.client.post(f'/platform-admin/company/{self.cid}/pro',data=payload,follow_redirects=True)
+            self.assertEqual(r.status_code,200,r.text)
+            self.assertIn('Berhasil mengaktifkan PRO',r.text)
+            with Session() as s:self.assertEqual(s.get(Company,self.cid).pro_until,expected)
+            # Reusing the same browser form must not extend the duration again.
+            r=self.client.post(f'/platform-admin/company/{self.cid}/pro',data=payload,follow_redirects=True)
+            self.assertIn('Paket perusahaan sudah berubah',r.text)
+            with Session() as s:self.assertEqual(s.get(Company,self.cid).pro_until,expected)
+            self.assertIn('PRO Aktif',self.client.get('/settings/plan').text)
+        # Customer logout doesn't discard the separate admin cookie.
+        self.client.post('/logout',follow_redirects=False)
+        self.assertEqual(self.client.get('/platform-admin').status_code,200)
+        # New customer login/registration while admin is open is isolated as well.
+        email=str(uuid.uuid4())+'@example.com'
+        self.client.post('/register',data={'name':'New','email':email,'password':'TestPassword2026','company':'New','whatsapp':'081234567890'},follow_redirects=False)
+        self.assertEqual(self.client.get('/platform-admin').status_code,200)
+        self.client.post('/platform-admin/logout',follow_redirects=False)
+        self.assertEqual(self.client.get('/settings/plan').status_code,200)
+        expired=self.client.get('/platform-admin',follow_redirects=False)
+        self.assertEqual(expired.status_code,303);self.assertIn('/platform-admin/login',expired.headers['location'])
+
+    def test_missing_admin_and_invalid_csrf_never_activate(self):
+        self.configure_admin()
+        with Session.begin() as s:
+            c=s.get(Company,self.cid);c.plan='free';c.pro_until=''
+        payload={'csrf':'invalid','billing_cycle':'annual'}
+        path=f'/platform-admin/company/{self.cid}/pro'
+        r=self.client.post(path,data=payload,follow_redirects=False)
+        self.assertEqual(r.status_code,403);self.assertIn('Login Admin',r.text)
+        self.login_admin(self.client)
+        r=self.client.post(path,data=payload,follow_redirects=False)
+        self.assertEqual(r.status_code,403)
+        with Session() as s:self.assertEqual(s.get(Company,self.cid).plan,'free')
+        bad=self.client.post('/platform-admin/login',data={'email':'admin@example.com','password':'wrong'},follow_redirects=False)
+        self.assertEqual(bad.status_code,401)
+        self.assertIn('Email atau password administrator',bad.text)
+        regular=self.client.post('/login',data={'email':'admin@example.com','password':'wrong'},follow_redirects=False)
+        self.assertEqual(regular.status_code,401);self.assertIn('/platform-admin/login',regular.text)
+
+if __name__=='__main__':unittest.main()

@@ -1,4 +1,4 @@
-<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Billing &amp; Subscription · Aciscounting</title><link rel="stylesheet" href="/static/billing-admin.css?v=35"><link rel="icon" href="/static/aciscounting-icon.png"></head>
+<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Billing &amp; Subscription · Aciscounting</title><link rel="stylesheet" href="/static/billing-admin.css?v=36"><link rel="icon" href="/static/aciscounting-icon.png"></head>
 <body><main>
 <header><div><a href="/platform-admin" class="back">← Panel Admin</a><h1>Billing &amp; Subscription</h1></div><form method="post" action="/platform-admin/logout"><button type="submit" class="secondary">Keluar</button></form></header>
 {% if notice %}<div class="notice" role="status">{{notice}}</div>{% endif %}
@@ -57,4 +57,4 @@
 {% endif %}
 <section class="panel"><h2>Riwayat notifikasi email</h2><p class="muted">Email bersifat opsional. Bukti pembayaran tidak pernah dikirim sebagai lampiran email admin.</p><div class="scroll"><table><thead><tr><th>Jenis / subjek</th><th>Penerima</th><th>Status</th><th>Aksi</th></tr></thead><tbody>{% for e in emails %}<tr><td>{{e.subject}}<small>{{ftime(e.created_at)}}</small></td><td>{{e.recipient}}</td><td>{{{'disabled':'Belum dikonfigurasi','queued':'Menunggu','sent':'Diterima penyedia','failed':'Gagal'}.get(e.status,e.status)}}</td><td>{% if email_enabled and e.id in retryable %}<form method="post" action="/platform-admin/billing/{{order.id}}/email/{{e.id}}/retry"><input type="hidden" name="csrf" value="{{csrf}}"><button class="secondary" type="submit">Coba kirim lagi</button></form>{% else %}—{% endif %}</td></tr>{% else %}<tr><td colspan="4">Belum ada notifikasi.</td></tr>{% endfor %}</tbody></table></div></section>
 {% endif %}
-</main><script src="/static/billing-admin.js?v=35"></script></body></html>
+</main><script src="/static/billing-admin.js?v=36"></script></body></html>

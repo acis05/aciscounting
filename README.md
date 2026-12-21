@@ -1,6 +1,6 @@
-# aciscounting.id v3.5.0 — Emerald Navy & Kuota FREE
+# aciscounting.id v3.6.0 — Perbaikan Login & Aktivasi Admin
 
-**Versi terbaru:** lihat [README_UPDATE_v3.5.md](README_UPDATE_v3.5.md). Paket FREE: 10 barang/jasa, 10 pelanggan, 10 pemasok, 10 faktur penjualan dan 10 faktur pembelian per bulan, maksimal 100 total transaksi operasional per bulan. Emerald Navy, billing, dan semua batas PRO tetap.
+**Versi terbaru:** lihat [README_UPDATE_v3.6.md](README_UPDATE_v3.6.md). Login admin terpisah dari pengguna, feedback aktivasi PRO bulanan/tahunan dan proteksi form lama. Kuota FREE v3.5 dan tampilan Emerald Navy tetap.
 
 # aciscounting.id v3.2.0 — PRO Bulanan, Tahunan & Notifikasi Email
 

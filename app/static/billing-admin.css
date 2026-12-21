@@ -19,3 +19,9 @@ main>header h1{color:#f0f5fc;margin:7px 0 4px}main>header a{color:#7cdbba}main>h
 .panel,.stats>section{box-shadow:0 4px 15px #13263e08}th{background:#f3f7f7;color:#64778a}
 .stats small,.muted,.meta small,td small{color:#64778a}
 @media(max-width:650px){main>header{padding:14px}main>header h1{font-size:22px}}
+.admin-auth{min-height:100vh;background:radial-gradient(ellipse at 15% 5%,#087c6020,transparent 55%),#f3f7f7}
+.admin-auth-main{min-height:100vh;display:grid;place-items:center;padding:20px}
+.admin-auth-card{width:min(100%,470px);margin:0;padding:28px}
+.admin-auth-brand{display:flex;align-items:center;gap:12px;margin-bottom:24px;color:#101d34}.admin-auth-brand img{border-radius:10px;object-fit:contain}.admin-auth-brand strong,.admin-auth-brand small{display:block}.admin-auth-brand small{font-size:11px;color:#64778a}
+.admin-auth-card h1{font-size:25px;margin:0 0 8px}.admin-auth-card p{margin:10px 0 15px}.admin-auth-form{display:grid;gap:15px;margin:20px 0}.admin-auth-form label{display:grid;gap:7px;font-size:13px;font-weight:650}.admin-auth-form input{min-height:44px}.admin-auth-form button{min-height:45px}.admin-login-link{font-size:12px}
+@media(max-width:500px){.admin-auth-card{padding:20px}.admin-auth-form input{font-size:16px}}

@@ -106,7 +106,10 @@ class BillingIntegrationTests(unittest.TestCase):
             self.assertEqual(r.status_code,303)
             self.assertEqual(other.get('/settings/upgrade?invoice='+str(bid)).status_code,404)
             self.assertEqual(other.get(f'/settings/upgrade/{bid}/invoice.pdf').status_code,404)
-            self.assertEqual(other.get('/platform-admin/billing').status_code,403)
+            denied=other.get('/platform-admin/billing',follow_redirects=False)
+            self.assertEqual(denied.status_code,303)
+            self.assertEqual(denied.headers['location'],'/platform-admin/login?expired=1')
+            self.assertEqual(other.get('/platform-admin/billing/count',headers={'Accept':'application/json'}).status_code,403)
             with Session() as s:pid=s.query(BillingProof).filter_by(invoice_id=bid).first().id
             self.assertEqual(other.get(f'/settings/upgrade/{bid}/proof/{pid}').status_code,404)
         self.assertEqual(self.upload(bid,fields['csrf'],b'%PDF-1.5\n%%EOF').status_code,303)
