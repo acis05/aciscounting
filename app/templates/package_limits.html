@@ -1,0 +1,9 @@
+{% if quota_rows is defined %}
+<section class="card quota-plan">
+  <h2>Kapasitas paket FREE &amp; PRO</h2>
+  <div class="scroll"><table class="quota-table"><thead><tr><th scope="col">Kapasitas</th><th scope="col">FREE</th><th scope="col">PRO</th></tr></thead><tbody>
+    {% for label,free,pro in quota_rows %}<tr><td>{{label}}</td><td><strong>{{free}}</strong></td><td>{{pro}}</td></tr>{% endfor %}
+  </tbody></table></div>
+  <p class="muted quota-note">Kuota 10 faktur penjualan dan 10 faktur pembelian per bulan dihitung masing-masing. Batas total transaksi FREE sudah mencakup faktur, kas/bank, jurnal, penerimaan penjualan, pembayaran pembelian, dan transaksi operasional lain pada bulan tanggal transaksi. Saldo awal tidak dihitung. Data lama tetap dapat dilihat; perubahan yang tidak menambah kuota bulan berjalan tetap diperbolehkan.</p>
+</section>
+{% endif %}

@@ -14,6 +14,8 @@ const fixtures=process.argv[2],root=path.resolve(__dirname,'..');
     if(!allowSave)return route.fulfill({status:409,contentType:'application/json',body:JSON.stringify({detail:'Nomor dokumen sudah digunakan.'})});
     return route.fulfill({status:303,headers:{location:'/documents/purchase?view=list'}});
    }
+   if(u.pathname==='/ui/search')return route.fulfill({contentType:'application/json',body:JSON.stringify({results:[{label:'PB-EXAMPLE',description:'Faktur Pembelian',url:'/documents/purchase?view=list#doc-111'}]})});
+   if(u.pathname==='/')return route.fulfill({contentType:'text/html',body:fs.readFileSync(path.join(fixtures,'dashboard.html'))});
    if(u.pathname.startsWith('/documents/'))return route.fulfill({contentType:'text/html',body:fs.readFileSync(path.join(fixtures,u.pathname.split('/')[2]+'.html'))});
    if(u.pathname.startsWith('/static/')&&/\.(js|css)$/.test(u.pathname))return route.fulfill({contentType:u.pathname.endsWith('.js')?'application/javascript':'text/css',body:fs.readFileSync(root+'/app'+u.pathname)});
    return route.fulfill({status:404,body:''});
@@ -30,6 +32,9 @@ const fixtures=process.argv[2],root=path.resolve(__dirname,'..');
   assert.equal(await page.locator('.workspace-tab.active .workspace-dot').textContent(),'●');
   await page.evaluate(()=>AcisWorkspace.open('/documents/sale'));
   await form().locator('[name=number]').fill('PJ-UNSAVED');
+  assert.equal(await page.evaluate(()=>AcisWorkspace.hasUnsaved()),true);
+  assert.equal(await page.evaluate(()=>AcisUI.back()),true);
+  assert.equal(await form().locator('[name=number]').inputValue(),'PB-UNSAVED');
   await page.locator('.workspace-select').first().click();
   assert.equal(await form().locator('[name=number]').inputValue(),'PB-UNSAVED');
   assert.equal(await form().locator('[name="qty[]"]').inputValue(),'2,5');

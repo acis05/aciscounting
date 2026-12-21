@@ -1,3 +1,15 @@
+# aciscounting.id v3.5.0 — Emerald Navy & Kuota FREE
+
+**Versi terbaru:** lihat [README_UPDATE_v3.5.md](README_UPDATE_v3.5.md). Paket FREE: 10 barang/jasa, 10 pelanggan, 10 pemasok, 10 faktur penjualan dan 10 faktur pembelian per bulan, maksimal 100 total transaksi operasional per bulan. Emerald Navy, billing, dan semua batas PRO tetap.
+
+# aciscounting.id v3.2.0 — PRO Bulanan, Tahunan & Notifikasi Email
+
+**Riwayat v3.2:** lihat [README_UPDATE_v3.2.md](README_UPDATE_v3.2.md). PRO Rp49.000/bulan atau Rp388.000/tahun, dengan invoice dan verifikasi sesuai paket. Notifikasi email menggunakan Resend HTTPS (opsional dan perlu konfigurasi). Seluruh fitur versi sebelumnya dipertahankan. Bagian berikut adalah riwayat versi.
+
+# aciscounting.id v3.1.0 — Billing & Subscription Management
+
+**Riwayat v3.1:** lihat [README_UPDATE_v3.1.md](README_UPDATE_v3.1.md). Invoice PRO otomatis, bukti bayar privat, dashboard verifikasi platform administrator dan perpanjangan satu tahun setelah pembayaran dikonfirmasi. Pengiriman email opsional dan default belum dikonfigurasi. Seluruh fitur v3.0 tetap dipertahankan.
+
 # aciscounting.id v3.0.0 — Smart Audit, Acis Price Intelligence, Ke Mana Uang Saya?
 
 **Versi terbaru:** lihat [README_UPDATE_v3.0.md](README_UPDATE_v3.0.md). Ketiga laporan baru tersedia di menu Analisis Bisnis, dan riwayat harga dapat diperiksa langsung di faktur pembelian. Seluruh fitur v2.9 tetap berlaku. Riwayat versi lama di bawah.

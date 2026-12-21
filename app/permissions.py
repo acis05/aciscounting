@@ -5,9 +5,11 @@ are consulted only if that module/action has no new explicit rule.
 """
 from datetime import date, datetime, timezone, timedelta
 
-APP_VERSION = '3.0.0'
+APP_VERSION = '3.5.0'
 PRO_PRICE_IDR = 388000
+PRO_MONTHLY_PRICE_IDR = 49000
 PRO_PRICE_LABEL = 'Rp'+f'{PRO_PRICE_IDR:,}'.replace(',','.')
+PRO_MONTHLY_PRICE_LABEL = 'Rp'+f'{PRO_MONTHLY_PRICE_IDR:,}'.replace(',','.')
 ROLES = {
     'admin': 'Admin', 'accounting': 'Akuntansi', 'sales': 'Penjualan',
     'purchasing': 'Pembelian', 'viewer': 'Viewer',

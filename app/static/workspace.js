@@ -36,7 +36,7 @@
   function linkURL(e){
     if(!isLink(e))return null;
     const a=e.target.closest?.('a[href]');
-    if(!a||a.hasAttribute('download')||(a.target&&a.target!=='_self'))return null;
+    if(!a||a.hasAttribute('data-billing-refresh')||a.hasAttribute('download')||(a.target&&a.target!=='_self'))return null;
     const href=a.getAttribute('href');
     if(!href||href.startsWith('#'))return null;
     return eligible(a.href,location.href,origin);
@@ -132,7 +132,7 @@
   const message=document.createElement('div');message.className='workspace-message';message.setAttribute('role','status');message.hidden=true;
   const area=document.createElement('div');area.className='workspace-frame-area';
   main.replaceChildren(bar,message,area);main.classList.add('workspace-main');document.body.classList.add('workspace-shell');
-  let active=null,nextId=0,noticeTimer;const tabs=[];
+  let active=null,nextId=0,noticeTimer;const tabs=[],visits=[];
   const byFrame=frame=>tabs.find(t=>t.frame===frame);
   const current=()=>tabs.find(t=>t.id===active);
 
@@ -148,13 +148,15 @@
     t.select.setAttribute('aria-label',t.select.title);
     t.close.disabled=t.saving;
   }
-  function activate(t,push=true){
+  function activate(t,push=true,remember=true){
     if(!t)return;
+    if(remember && active!==null && active!==t.id){visits.push(active);if(visits.length>100)visits.shift();}
     active=t.id;
     for(const each of tabs){
       const on=each.id===active;each.frame.hidden=!on;each.item.classList.toggle('active',on);
       each.select.setAttribute('aria-selected',String(on));each.select.tabIndex=on?0:-1;
     }
+    window.dispatchEvent(new CustomEvent("acis:workspace-change",{detail:{url:t.url}}));
     t.item.scrollIntoView({block:'nearest',inline:'nearest'});
     if(push){
       try{history.pushState({acisTab:t.id},'',t.url);}catch(_){}
@@ -203,7 +205,7 @@
         f.title=t.title;
         // Fresh real document = fresh input state; its child script will mark edits.
         if(!f.contentWindow.AcisWorkspaceChild){t.dirty=false;t.saving=false;t.ref='';}refresh(t);
-        if(active===t.id)history.replaceState({acisTab:t.id},'',t.url);
+        if(active===t.id){history.replaceState({acisTab:t.id},'',t.url);window.dispatchEvent(new CustomEvent("acis:workspace-change",{detail:{url:t.url}}));}
       }catch(_){}
     });
     f.src=u.href;area.append(f);refresh(t);activate(t,!first);
@@ -212,9 +214,26 @@
   window.AcisWorkspace={
     open:(value,force=false)=>open(value,force),
     setState:(frame,dirty,saving,ref='')=>{const t=byFrame(frame);if(t){t.dirty=dirty;t.saving=saving;t.ref=ref;refresh(t);}},
-    notice
+    notice,
+    get activeUrl(){return current()?.url||location.pathname;},
+    hasUnsaved:()=>tabs.some(t=>t.dirty||t.saving),
+    isSaving:()=>tabs.some(t=>t.saving),
+    back(){
+      while(visits.length){
+        const previousId=visits.pop();const previous=tabs.find(t=>t.id===previousId);
+        if(previous&&previous.id!==active){activate(previous,true,false);return true;}
+      }
+      if(new URL(current()?.url||location.href,location.href).pathname!=='/'&&document.querySelector('.sidebar a[href="/"]')){
+        if(tabs.length>=MAX_TABS&&!tabs.some(t=>new URL(t.url,location.href).pathname==='/'))return false;
+        const home=tabs.find(t=>new URL(t.url,location.href).pathname==='/');
+        if(home)activate(home,true,false);else{open('/');visits.pop();}
+        return true;
+      }
+      return false;
+    }
   };
   document.addEventListener('click',e=>{const u=linkURL(e);if(u){e.preventDefault();open(cleanUrl(u));}});
+  document.addEventListener('submit',e=>{if(e.target.action&&new URL(e.target.action,location.href).pathname==='/logout'&&tabs.some(t=>t.saving||t.dirty)){if(tabs.some(t=>t.saving)||!confirm('Ada transaksi belum disimpan. Tetap keluar?'))e.preventDefault();}});
   add.addEventListener('click',()=>{
     const t=current();if(!t)return;
     const u=new URL(t.url,location.href);
@@ -223,7 +242,7 @@
   });
   window.addEventListener('popstate',e=>{
     const t=tabs.find(x=>x.id===e.state?.acisTab);
-    if(t)activate(t,false);
+    if(t){if(visits[visits.length-1]===t.id)visits.pop();activate(t,false,false);}
     else if(current())history.replaceState({acisTab:current().id},'',current().url);
   });
   window.addEventListener('beforeunload',e=>{

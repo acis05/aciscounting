@@ -1,0 +1,28 @@
+<section class="dashboard-intro">
+  <div><h2>Ringkasan bisnis</h2><p class="muted">Pantau kondisi keuangan perusahaan Anda.</p></div>
+  <div class="dashboard-actions">
+    <form method="get" action="/" class="dashboard-period"><label>Periode <input aria-label="Periode dashboard" type="month" name="period" min="1901-01" max="{{today[:7]}}" value="{{ui.period}}"></label><button class="ghost" type="submit">Tampilkan</button></form>
+    {% if can('documents/sale','create') or can('documents/purchase','create') or can('documents/journal','create') or can('documents/cash_in','create') or can('documents/cash_out','create') %}
+    <details class="quick-actions"><summary class="button">{{ui_icon('plus')}} Transaksi Baru</summary><div class="quick-menu">{% for path,name in [('sale','Faktur Penjualan'),('purchase','Faktur Pembelian'),('cash_in','Kas/Bank Masuk'),('cash_out','Kas/Bank Keluar'),('journal','Jurnal Umum')] %}{% if can('documents/'+path,'create') %}<a href="/documents/{{path}}">{{name}}</a>{% endif %}{% endfor %}</div></details>
+    {% endif %}
+  </div>
+</section>
+<div class="cards dashboard-kpis">
+{% for k in ui.cards %}<article class="card stat"><div class="kpi-top"><span class="kpi-icon kpi-{{loop.index}}">{{ui_icon(k.icon)}}</span><small>{{k.label}}</small></div><strong>{{cash(k.value)}}</strong><div class="kpi-note">{% if k.change is not none %}<span class="kpi-change {{'down' if k.change<0 else ''}}">{{'+' if k.change>0 else ''}}{{'%0.1f'|format(k.change)|replace('.',',')}}%</span> <span>vs bulan lalu</span>{% else %}<span>{{k.note}}</span>{% endif %}</div></article>{% endfor %}
+</div>
+<div class="dashboard-main">
+<section class="card revenue-panel"><div class="panel-head"><div><h2>Tren Penjualan</h2><p class="muted">Pendapatan bersih · 6 bulan hingga {{ui.period_label}}</p></div><span class="chart-key"><i></i> Pendapatan</span></div>
+  <div class="revenue-chart {{'revenue-no-negative' if not ui.has_negative else 'revenue-no-positive' if not ui.has_positive else ''}}" role="list" aria-label="Tren pendapatan bulanan">
+    {% for m in ui.chart %}<div class="revenue-month" role="listitem"><div class="revenue-value" title="{{cash(m.value)}}">{{cash(m.value)}}</div><div class="revenue-bars"><div class="revenue-positive"><i style="height:{{m.percent if m.value>0 else 0}}%"></i></div><div class="revenue-negative"><i style="height:{{m.percent if m.value<0 else 0}}%"></i></div></div><span>{{m.label}} <small>{{m.year}}</small></span></div>{% endfor %}
+  </div>
+  {% if can('reports/profit') %}<a class="panel-link" href="/reports/profit">Lihat laporan laba rugi →</a>{% endif %}
+</section>
+<section class="card business-panel"><div class="panel-head"><div><h2>Analisis Bisnis</h2><p class="muted">Insight untuk keputusan lebih baik</p></div></div>
+  {% for path,icon,name,desc in [('smart_audit','shield','Smart Audit','Temukan anomali pembukuan'),('price_intelligence','trend','Acis Price Intelligence','Pantau harga dan margin barang'),('cash_explanation','wallet','Ke Mana Uang Saya?','Telusuri arus kas bisnis')] %}{% if can('reports/'+path) %}<a class="insight-link" href="/reports/{{path}}"><span class="insight-icon">{{ui_icon(icon)}}</span><span><strong>{{name}}</strong><small>{{desc}}</small></span><b>›</b></a>{% endif %}{% endfor %}
+  {% if not (can('reports/smart_audit') or can('reports/price_intelligence') or can('reports/cash_explanation')) %}<p class="muted">Menu analisis mengikuti hak akses akun Anda.</p>{% endif %}
+</section>
+</div>
+<section class="card recent-panel"><div class="panel-head"><div><h2>Transaksi Terbaru</h2><p class="muted">{{ui.period_label}} · transaksi tercatat</p></div>{% if can('transactions') %}<a class="panel-link" href="/transactions">Lihat semua →</a>{% endif %}</div>
+{% if ui.recent %}<div class="scroll"><table class="recent-table"><thead><tr><th>Nomor transaksi</th><th>Tanggal</th><th>Jenis</th><th>Pelanggan / Pemasok</th><th class="num">Nominal</th><th>Status</th></tr></thead><tbody>{% for d in ui.recent %}<tr><td><a href="{{d.url}}"><strong>{{d.number}}</strong></a></td><td>{{d.date}}</td><td>{{d.kind}}</td><td>{{d.party or '—'}}</td><td class="num">{{cash(d.amount) if d.amount is not none else '—'}}</td><td><span class="tag">Tercatat</span></td></tr>{% endfor %}</tbody></table></div>{% else %}<div class="empty-dashboard"><span>{{ui_icon('list')}}</span><strong>Belum ada transaksi pada periode ini</strong><p class="muted">Transaksi yang tercatat dan dapat Anda lihat akan muncul di sini.</p></div>{% endif %}
+</section>
+<div class="dashboard-section-title"><h2>Ringkasan tambahan</h2><p class="muted">Akumulasi data dan pemeriksaan pembukuan saat ini.</p></div>

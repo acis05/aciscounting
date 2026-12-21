@@ -23,7 +23,7 @@ class TransactionsTests(unittest.TestCase):
         self.client.__enter__()
         self.addCleanup(self.client.__exit__,None,None,None)
         import uuid
-        result=self.client.post('/register',data={'name':'Test','email':str(uuid.uuid4())+'@example.com','password':'TestPassword2026','company':'Test'},follow_redirects=False)
+        result=self.client.post('/register',data={'name':'Test','email':str(uuid.uuid4())+'@example.com','password':'TestPassword2026','company':'Test','whatsapp':'081234567890'},follow_redirects=False)
         self.assertEqual(result.status_code,303)
         with Session.begin() as s:
             c=s.query(Company).order_by(Company.id.desc()).first()

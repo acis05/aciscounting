@@ -228,3 +228,48 @@ input.localized-number{font-variant-numeric:tabular-nums;text-align:right}
  .price-history-panel{min-width:0}
 }
 .analysis-detail-title .analysis-bar{display:block;margin:3px 0 0;max-width:100%}
+
+/* v3.1: billing */
+.billing-plan-title,.billing-invoice-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.billing-plan-title h2,.billing-invoice-head h2{margin:0 0 5px}
+.billing-price{color:var(--accent);font-size:clamp(22px,3vw,32px);letter-spacing:-.03em}
+.billing-features{display:grid;grid-template-columns:1fr 1fr;gap:8px 20px;padding-left:20px}
+.billing-instructions{background:var(--bg);border:1px solid var(--border);border-radius:9px;padding:12px 14px;margin:13px 0;line-height:1.5}
+.billing-instructions p{margin:5px 0 0}
+.billing-form-full{grid-column:1/-1}
+.billing-feedback{background:#e0f2e8;color:#155c40;padding:12px;border-radius:8px}
+.billing-status{display:inline-block;padding:5px 8px;border-radius:12px;font-weight:650;line-height:1.35;font-size:11px;white-space:normal;background:#e7ece8;color:#405b4e}
+.billing-status.review,.billing-status.awaiting_payment{background:#fff0d3;color:#855400}
+.billing-status.needs_revision,.billing-status.cancelled{background:#fce6e6;color:#9e3030}
+.billing-status.approved{background:#dbf3e6;color:#126343}
+.billing-meta{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;border-top:1px solid var(--border);padding:15px 0}
+.billing-meta div{display:flex;flex-direction:column;gap:4px;min-width:0;overflow-wrap:anywhere}
+.billing-meta small{font-size:12px;color:var(--muted)}
+.billing-line,.billing-total{display:flex;justify-content:space-between;gap:14px;padding:12px 0;border-top:1px solid var(--border);align-items:center}
+.billing-line small{display:block;margin-top:4px}
+.billing-total{font-weight:700;font-size:17px}.billing-total strong{font-size:24px;color:var(--accent);white-space:nowrap}
+.billing-bank{padding:13px 15px;border:1px solid var(--border);border-radius:10px;margin:12px 0}
+.billing-bank h3{margin:0 0 10px;font-size:15px}.billing-bank dl{display:grid;grid-template-columns:100px 1fr;gap:7px 12px;margin:0}
+.billing-bank dt{color:var(--muted);font-size:13px}.billing-bank dd{margin:0;overflow-wrap:anywhere}
+.billing-rekening{font-weight:750;font-size:18px;letter-spacing:.02em;font-variant-numeric:tabular-nums}
+.billing-small{font-size:12px;line-height:1.5}
+.billing-danger{background:#fce6e6;color:#9e3030;border-radius:8px;padding:12px;line-height:1.5}
+.billing-approved{background:#dbf3e6;color:#126343;border-radius:8px;padding:12px;line-height:1.5}
+.billing-approved p{margin:6px 0}
+.billing-upload input[type=file]{width:100%;border:1px dashed var(--border);background:var(--bg);padding:12px;min-height:48px}
+@media(max-width:650px){.billing-features{grid-template-columns:1fr}.billing-meta{grid-template-columns:1fr}.billing-total strong{font-size:20px}.billing-bank dl{grid-template-columns:85px 1fr}.billing-invoice-head h2{overflow-wrap:anywhere}.billing-plan-title{gap:8px}}
+
+/* Billing v3.2: responsive plan selection */
+.billing-options{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:12px 0}
+.billing-option{border:1px solid var(--border);border-radius:10px;padding:14px;min-width:0}
+.billing-option small{display:block;margin-top:4px}
+.billing-savings{color:var(--accent);font-weight:650}
+.billing-choose{border:0;margin:0;padding:0;min-width:0}
+.billing-choose legend{font-weight:650}
+.billing-choice{display:flex;align-items:center;gap:12px;cursor:pointer}
+.billing-choice input[type=radio]{width:18px;height:18px;min-height:0;margin:0;flex:none;accent-color:var(--accent)}
+.billing-choice:has(input:checked){border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+@media(max-width:550px){.billing-options{grid-template-columns:1fr}}
+
+.registration-error{padding:12px;border:1px solid #efc4c4;background:#fff0ef;color:#922b2b;border-radius:9px;line-height:1.5;font-size:13px}
+.auth-hint{display:block;font-size:12px;line-height:1.5;margin-top:-4px;margin-bottom:10px}

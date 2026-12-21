@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>Kontak Pendaftar · Aciscounting</title><link rel="stylesheet" href="/static/billing-admin.css?v=35"><link rel="icon" href="/static/aciscounting-icon.png"></head>
+<body><main>
+<header><div><a class="back" href="/platform-admin">← Panel Admin</a><h1>Kontak Pendaftar</h1></div><form method="post" action="/platform-admin/logout"><button class="secondary" type="submit">Keluar</button></form></header>
+{% if notice %}<p class="notice" role="status">{{notice}}</p>{% endif %}
+<div class="stats contact-stats"><section><small>Total pengguna</small><strong>{{total}}</strong></section><section><small>WhatsApp terisi</small><strong>{{filled}}</strong></section><section><small>Belum diisi</small><strong>{{total-filled}}</strong></section></div>
+<section class="panel">
+<div class="section-title"><div><h2>Daftar pengguna &amp; WhatsApp</h2><p class="muted">Nomor adalah kontak yang diisi saat daftar atau diperbarui admin; belum diverifikasi melalui OTP.</p></div></div>
+<form method="get" action="/platform-admin/contacts" class="contact-filters"><label>Cari nama, email, perusahaan, atau WhatsApp<input type="search" name="q" value="{{q}}" placeholder="Contoh: 0812 atau nama usaha" maxlength="120"></label><label>Status kontak<select name="status"><option value="all" {{'selected' if status=='all'}}>Semua</option><option value="filled" {{'selected' if status=='filled'}}>Sudah terisi</option><option value="missing" {{'selected' if status=='missing'}}>Belum diisi</option></select></label><button type="submit">Cari</button><a href="/platform-admin/contacts" class="button-link secondary">Reset</a></form>
+<p class="muted">Menampilkan {{rows|length}} dari {{total}} pengguna · terbaru terlebih dahulu</p>
+<div class="scroll"><table class="contacts-table"><thead><tr><th>Nama / email</th><th>Perusahaan</th><th>WhatsApp</th><th>Terdaftar</th><th>Aksi</th></tr></thead><tbody>
+{% for u in rows %}
+<tr><td><strong>{{u.name or '—'}}</strong><small>{{u.email}}</small><small>{{u.account_type}}{% if u.suspended %} · Suspend{% endif %}</small></td>
+<td>{{u.company}}<small>Paket {{u.plan}}</small></td>
+<td>{% if u.phone %}<strong class="num">{{u.phone}}</strong>{% else %}<span class="pill awaiting_payment">Belum diisi</span>{% endif %}</td>
+<td>{{u.registered}}</td>
+<td><div class="contact-actions">{% if u.link %}<a class="button-link" href="{{u.link}}" target="_blank" rel="noopener noreferrer">Chat WA ↗</a>{% endif %}<details><summary>{{'Edit nomor' if u.phone else 'Isi nomor'}}</summary><form method="post" action="/platform-admin/user/{{u.id}}/whatsapp" class="contact-edit"><input type="hidden" name="csrf" value="{{csrf}}"><label for="wa-{{u.id}}">Nomor WhatsApp</label><input id="wa-{{u.id}}" type="tel" name="whatsapp" value="{{u.phone}}" placeholder="08xxxxxxxxxx" maxlength="30" required><button type="submit">Simpan</button></form></details></div></td></tr>
+{% else %}<tr><td colspan="5" class="muted">Tidak ada pengguna yang cocok dengan pencarian.</td></tr>{% endfor %}
+</tbody></table></div>
+<p class="muted">Akun lama atau anggota tim yang belum mengisi nomor tetap dapat digunakan. Tombol Chat WA membuka WhatsApp; tidak mengirim pesan otomatis. Gunakan kontak hanya untuk keperluan layanan pelanggan.</p>
+</section>
+</main></body></html>

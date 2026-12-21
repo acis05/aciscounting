@@ -1,0 +1,60 @@
+<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Billing &amp; Subscription · Aciscounting</title><link rel="stylesheet" href="/static/billing-admin.css?v=35"><link rel="icon" href="/static/aciscounting-icon.png"></head>
+<body><main>
+<header><div><a href="/platform-admin" class="back">← Panel Admin</a><h1>Billing &amp; Subscription</h1></div><form method="post" action="/platform-admin/logout"><button type="submit" class="secondary">Keluar</button></form></header>
+{% if notice %}<div class="notice" role="status">{{notice}}</div>{% endif %}
+<div class="stats"><section><small>Menunggu verifikasi</small><strong id="billing-review-count">{{counts.pending}}</strong></section><section><small>Melewati 24 jam</small><strong id="billing-overdue-count" class="warn">{{counts.overdue}}</strong></section><section><small>Menunggu pembayaran</small><strong>{{counts.awaiting}}</strong></section><section><small>Pembayaran disetujui bulan ini</small><strong>{{money(counts.approved_amount)}}</strong><small>{{counts.approved}} invoice</small></section></div>
+<p id="billing-new-notice" class="notice" role="status" hidden></p>
+<div class="notice {% if not email_enabled %}muted{% endif %}">
+{% if not email_enabled %}<strong>Email otomatis belum dikonfigurasi</strong><p>Tambahkan BILLING_RESEND_API_KEY dan BILLING_FROM_EMAIL di Railway. Permintaan verifikasi tetap muncul di dashboard.</p>{% else %}<strong>Notifikasi email · {{'Resend HTTPS' if email_provider=='resend' else 'SMTP'}}</strong><p>Konfigurasi tersedia. Status pengiriman setiap invoice dapat dilihat di detail.</p>{% endif %}
+<p>Penerima notifikasi: <strong>{{cfg.notify_email}}</strong></p>
+{% if orders is defined %}<form method="post" action="/platform-admin/billing/test-email"><input type="hidden" name="csrf" value="{{csrf}}"><button type="submit" class="secondary" {{'disabled' if not email_enabled}}>Kirim email tes</button></form>{% endif %}
+</div>
+{% if orders is defined %}
+<section class="panel">
+  <div class="section-title"><h2>Permintaan pembayaran PRO</h2><form method="get" action="/platform-admin/billing"><label>Status<select name="status">{% for key,name in status_labels.items() %}<option value="{{key}}" {{'selected' if selected_status==key}}>{{name}}</option>{% endfor %}<option value="all" {{'selected' if selected_status=='all'}}>Semua invoice</option></select></label><label>Paket<select name="cycle"><option value="all" {{'selected' if selected_cycle=='all'}}>Semua paket</option>{% for key,plan in plans.items() %}<option value="{{key}}" {{'selected' if selected_cycle==key}}>{{plan.name}}</option>{% endfor %}</select></label><button type="submit">Tampilkan</button></form></div>
+  <div class="scroll"><table><thead><tr><th>Invoice / perusahaan</th><th>PIC / kontak</th><th>Paket / nominal</th><th>Waktu bukti diterima</th><th>Status</th><th>Aksi</th></tr></thead><tbody>
+  {% for o in orders %}<tr><td><strong>{{o.number}}</strong><small>{{o.company_name}}</small></td><td>{{o.pic_name}}<small>{{o.whatsapp}}</small><small>{{o.email}}</small></td><td class="num"><strong>{{invoice_plan(o).name}}</strong><small>{{money(o.amount)}}</small></td><td>{{ftime(o.submitted_at)}}{% if o.status=='review' and overdue(o.submitted_at) %}<small class="warn">Lewat target 24 jam</small>{% endif %}</td><td><span class="pill {{o.status}}">{{status_labels.get(o.status,o.status)}}</span></td><td><a class="button-link" href="/platform-admin/billing/{{o.id}}">{{'Verifikasi' if o.status=='review' else 'Detail'}}</a></td></tr>{% else %}<tr><td colspan="6" class="muted">Tidak ada invoice untuk status ini.</td></tr>{% endfor %}
+  </tbody></table></div><small class="muted">Maksimal 100 invoice terbaru untuk filter ini.</small>
+</section>
+<section class="panel">
+<details><summary><strong>Pengaturan rekening dan email notifikasi</strong></summary><p class="muted">Rekening baru hanya berlaku untuk invoice berikutnya. Invoice yang sudah diterbitkan tetap menyimpan informasi rekening aslinya.</p>
+<form method="post" action="/platform-admin/billing/settings" class="grid" onsubmit="return confirm('Simpan perubahan rekening untuk invoice baru? Pastikan nomor dan nama penerima sudah benar.');">
+<input type="hidden" name="csrf" value="{{csrf}}">
+<label>Bank<input name="bank_name" value="{{cfg.bank_name}}" maxlength="60" required></label>
+<label>No. rekening<input name="bank_number" value="{{cfg.bank_number}}" maxlength="35" required></label>
+<label>Atas nama<input name="bank_holder" value="{{cfg.bank_holder}}" maxlength="180" required></label>
+<label>Email admin<input type="email" name="notify_email" value="{{cfg.notify_email}}" maxlength="200" required></label>
+<div class="full"><button type="submit">Simpan pengaturan</button></div></form></details>
+</section>
+{% else %}
+<p><a href="/platform-admin/billing">← Kembali ke daftar pembayaran</a></p>
+<section class="panel"><div class="section-title"><h2>{{order.number}}</h2><span class="pill {{order.status}}">{{status_labels.get(order.status,order.status)}}</span></div>
+<div class="grid meta"><div><small>Nama perusahaan / PT</small><strong>{{order.company_name}}</strong></div><div><small>Nama PIC</small><strong>{{order.pic_name}}</strong></div><div><small>WhatsApp</small><strong>{{order.whatsapp}}</strong></div><div><small>Email</small><strong>{{order.email}}</strong></div><div><small>Paket langganan</small><strong>{{invoice_plan(order).name}} · {{invoice_plan(order).period}}</strong></div><div><small>Total pembayaran</small><strong>{{money(order.amount)}}</strong></div><div><small>Invoice diterbitkan</small><strong>{{ftime(order.created_at)}}</strong></div><div><small>Perusahaan terdaftar</small><strong>{{billing_company.name if billing_company else '—'}} · #{{order.company_id}}</strong></div><div><small>PRO tercatat sampai</small><strong>{{billing_company.pro_until or '—' if billing_company else '—'}}</strong></div><div><small>Rekening invoice</small><strong>{{order.bank_name}} {{order.bank_number}} a.n. {{order.bank_holder}}</strong></div><div><small>Bukti terbaru diterima</small><strong>{{ftime(order.submitted_at)}}</strong>{% if order.status=='review' and overdue(order.submitted_at) %}<small class="warn">Lewat target 24 jam</small>{% endif %}</div></div>
+<a class="button-link secondary" href="/platform-admin/billing/{{order.id}}/invoice.pdf" download>Unduh invoice PDF</a>
+{% if order.review_note %}<div class="notice">{{order.review_note}}</div>{% endif %}
+{% if order.status=='approved' %}<div class="success"><strong>Sudah disetujui — {{ftime(order.reviewed_at)}}</strong><p>PRO ditambahkan {{order.activation_start}} s.d. {{order.activation_end}}. Referensi mutasi: {{order.verified_reference}}.</p></div>{% endif %}
+</section>
+<section class="panel"><h2>Bukti pembayaran</h2><p class="muted">Unduh bukti untuk diperiksa. Bukti tidak membuktikan pembayaran berhasil; selalu cocokkan dengan mutasi rekening. Hindari membuka lampiran yang mencurigakan.</p>
+<div class="scroll"><table><thead><tr><th>Dikirim</th><th>Pengirim</th><th>Tanggal transfer</th><th>Catatan</th><th>File</th></tr></thead><tbody>
+{% for p in proofs %}<tr><td>{{ftime(p.created_at)}} {% if loop.first %}<small>Terbaru</small>{% endif %}</td><td>{{p.sender_name}}</td><td>{{p.payment_date}}</td><td>{{p.note or '—'}}</td><td><a href="/platform-admin/billing/{{order.id}}/proof/{{p.id}}" download>Unduh {{p.extension|upper}}</a><small>{{(p.size/1024)|round|int}} KB</small></td></tr>{% else %}<tr><td colspan="5">Belum ada bukti pembayaran.</td></tr>{% endfor %}
+</tbody></table></div></section>
+{% if order.status=='review' and latest %}
+<section class="panel">
+<h2>Verifikasi pembayaran</h2>
+{% if duplicate %}<div class="danger">File bukti identik sudah dipakai pada invoice yang disetujui. Periksa kemungkinan pembayaran ganda; file ini tidak boleh digunakan untuk aktivasi lagi.</div>{% endif %}
+<form method="post" action="/platform-admin/billing/{{order.id}}/review" class="grid" onsubmit="return confirm('Setujui pembayaran ini dan tambahkan PRO {{invoice_plan(order).period}}? Pastikan mutasi bank telah diperiksa.');">
+<input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="decision" value="approve"><input type="hidden" name="proof_id" value="{{latest.id}}">
+<label class="full">Referensi unik dari mutasi bank<input name="bank_reference" minlength="5" maxlength="120" required placeholder="Nomor referensi transaksi bank / ID mutasi unik"></label>
+<label class="full check"><input type="checkbox" name="confirmed" value="yes" required> Saya telah mencocokkan transfer {{money(order.amount)}} dengan mutasi rekening penerima dan memastikan belum pernah digunakan untuk invoice lain.</label>
+<div class="full"><button type="submit" {{'disabled' if duplicate}}>Verifikasi &amp; Aktifkan PRO {{invoice_plan(order).period}}</button></div>
+</form>
+<hr>
+<form method="post" action="/platform-admin/billing/{{order.id}}/review" class="grid">
+<input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="proof_id" value="{{latest.id}}">
+<label class="full">Jika pembayaran belum sesuai, berikan alasan untuk pelanggan<textarea name="review_note" rows="3" maxlength="500" required></textarea></label>
+<div class="full row"><button class="secondary" type="submit" name="decision" value="revision">Minta upload ulang</button><button class="danger-button" type="submit" name="decision" value="cancel" onclick="return confirm('Batalkan invoice? Hanya lakukan jika pembayaran tidak valid atau persoalan pembayaran telah diselesaikan.');">Tolak &amp; batalkan invoice</button></div></form>
+</section>
+{% endif %}
+<section class="panel"><h2>Riwayat notifikasi email</h2><p class="muted">Email bersifat opsional. Bukti pembayaran tidak pernah dikirim sebagai lampiran email admin.</p><div class="scroll"><table><thead><tr><th>Jenis / subjek</th><th>Penerima</th><th>Status</th><th>Aksi</th></tr></thead><tbody>{% for e in emails %}<tr><td>{{e.subject}}<small>{{ftime(e.created_at)}}</small></td><td>{{e.recipient}}</td><td>{{{'disabled':'Belum dikonfigurasi','queued':'Menunggu','sent':'Diterima penyedia','failed':'Gagal'}.get(e.status,e.status)}}</td><td>{% if email_enabled and e.id in retryable %}<form method="post" action="/platform-admin/billing/{{order.id}}/email/{{e.id}}/retry"><input type="hidden" name="csrf" value="{{csrf}}"><button class="secondary" type="submit">Coba kirim lagi</button></form>{% else %}—{% endif %}</td></tr>{% else %}<tr><td colspan="4">Belum ada notifikasi.</td></tr>{% endfor %}</tbody></table></div></section>
+{% endif %}
+</main><script src="/static/billing-admin.js?v=35"></script></body></html>

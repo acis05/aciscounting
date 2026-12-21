@@ -1,0 +1,68 @@
+{% set o=billing_order %}
+<section class="card billing-plan">
+  <div class="billing-plan-title"><div><h2>Aciscounting PRO</h2><p class="muted">Langganan per perusahaan · fitur PRO sama untuk kedua paket</p></div></div>
+  <div class="billing-options billing-price-options">
+    {% for key,plan in billing_plans.items() %}<div class="billing-option"><strong>{{plan.name}}</strong><div class="billing-price">{{billing_money(plan.amount)}}</div><small class="muted">/ {{plan.period}}</small>{% if key=='annual' %}<small class="billing-savings">Hemat {{billing_money(billing_plans.monthly.amount*12-plan.amount)}} dibanding 12 bulan</small>{% endif %}</div>{% endfor %}
+  </div>
+  <ul class="billing-features"><li>Multi-user dan multi-gudang</li><li>Impor transaksi dan master Excel</li><li>Ekspor laporan Excel dan PDF</li><li>Transfer gudang, retur, dan penyesuaian persediaan</li></ul>
+  <div class="billing-instructions"><strong>Pembayaran transfer bank</strong><p>Buat invoice, transfer sesuai instruksi, lalu unggah bukti pembayaran. {{billing_activation_text}}</p></div>
+</section>
+{% include "package_limits.html" %}
+{% if billing_notice %}<p class="health-ok billing-feedback" role="status">✓ {{billing_notice}}</p>{% endif %}
+{% if not billing_is_owner %}
+<section class="card"><p>Hanya Owner perusahaan yang dapat membuat invoice, mengunggah bukti, dan melihat riwayat pembayaran PRO.</p></section>
+{% else %}
+{% if billing_active and (not o or o.id!=billing_active.id) %}<section class="card"><a class="button" href="/settings/upgrade?invoice={{billing_active.id}}">Lihat invoice aktif {{billing_active.number}}</a></section>{% endif %}
+{% if not billing_active %}
+<section class="card billing-create">
+  <h2>{{'Perpanjang PRO' if plan_label=='PRO' else 'Proses upgrade ke PRO'}}</h2>
+  <p class="muted">Isi data penagihan untuk invoice. Harga dan masa langganan ditentukan oleh sistem.</p>
+  <form method="post" action="/settings/upgrade/create" class="grid">
+    <input type="hidden" name="csrf" value="{{billing_token}}">
+    <fieldset class="billing-form-full billing-choose"><legend>Pilih paket langganan</legend><div class="billing-options">{% for key,plan in billing_plans.items() %}<label class="billing-option billing-choice"><input type="radio" name="billing_cycle" value="{{key}}" {{'checked' if key=='annual'}} required><span><strong>{{plan.name}}</strong><small>{{billing_money(plan.amount)}} / {{plan.period}}</small></span></label>{% endfor %}</div></fieldset>
+    <label>Nama perusahaan / PT<input name="company_name" value="{{company.name}}" maxlength="180" required autocomplete="organization"></label>
+    <label>Nama PIC<input name="pic_name" value="{{user.name}}" maxlength="120" required autocomplete="name"></label>
+    <label>Nomor WhatsApp<input name="whatsapp" type="tel" value="{{user.whatsapp or ''}}" placeholder="08xxxxxxxxxx" maxlength="30" required autocomplete="tel"></label>
+    <label>Email invoice<input type="email" value="{{user.email}}" disabled></label>
+    <div class="billing-form-full"><button type="submit">Buat invoice PRO</button></div>
+  </form>
+</section>
+{% endif %}
+{% if o %}
+<section class="card billing-invoice">
+  <div class="billing-invoice-head"><div><h2>Invoice {{o.number}}</h2><p class="muted">Terbit {{billing_time(o.created_at)}}</p></div><span class="billing-status {{o.status}}">{{billing_status_labels.get(o.status,o.status)}}</span></div>
+  <div class="billing-meta"><div><small>Nama perusahaan / PT</small><strong>{{o.company_name}}</strong></div><div><small>Nama PIC</small><strong>{{o.pic_name}}</strong></div><div><small>Nomor WhatsApp</small><strong>{{o.whatsapp}}</strong></div><div><small>Email</small><strong>{{o.email}}</strong></div></div>
+  <div class="billing-line"><div><strong>Aciscounting {{billing_plan(o).name}}</strong><small class="muted">{{billing_plan(o).period}} / perusahaan</small></div><strong>{{billing_money(o.amount)}}</strong></div>
+  <div class="billing-total"><span>Total pembayaran</span><strong>{{billing_money(o.amount)}}</strong></div>
+  {% if o.status not in ['approved','cancelled'] %}
+    <div class="billing-bank"><h3>Rekening transfer</h3><dl><dt>Bank</dt><dd>{{o.bank_name}}</dd><dt>No. rekening</dt><dd class="billing-rekening">{{o.bank_number}}</dd><dt>Atas nama</dt><dd>{{o.bank_holder}}</dd></dl></div>
+    <p class="billing-instructions">{{billing_activation_text}}</p>
+  {% elif o.status=='approved' %}
+    <div class="billing-approved"><strong>Pembayaran sudah diverifikasi.</strong><p>Masa PRO yang ditambahkan: {{o.activation_start}} s.d. {{o.activation_end}}.</p><a href="/settings/plan" target="_top">Muat ulang aplikasi untuk membuka fitur PRO dan melihat masa berlaku</a></div>
+  {% else %}<p class="billing-danger">Invoice dibatalkan. Jangan transfer ke invoice ini. {{o.review_note or ''}}</p>{% endif %}
+  <div class="actions"><a class="button ghost" href="/settings/upgrade/{{o.id}}/invoice.pdf" download>Unduh invoice PDF</a>
+    {% if o.status=='awaiting_payment' %}<form method="post" action="/settings/upgrade/{{o.id}}/cancel" onsubmit="return confirm('Batalkan invoice yang belum dibayar? Jangan batalkan jika sudah transfer. Hubungi admin.');"><input type="hidden" name="csrf" value="{{billing_token}}"><button class="ghost" type="submit">Batalkan invoice</button></form>{% endif %}
+  </div>
+  {% if billing_email_status=='sent' %}<p class="muted billing-small">Invoice diterima penyedia email untuk {{o.email}}. Periksa Inbox atau Spam.</p>{% elif not billing_email_enabled %}<p class="muted billing-small">Email otomatis belum diaktifkan. Invoice tersedia di sini dan dapat diunduh.</p>{% elif billing_email_status %}<p class="muted billing-small">Invoice tersedia di aplikasi. Pengiriman email belum berhasil; hubungi {{o.notify_email}} bila diperlukan.</p>{% endif %}
+</section>
+{% if o.status in ['awaiting_payment','needs_revision'] %}
+<section class="card billing-upload"><h2>{{'Upload ulang bukti pembayaran' if o.status=='needs_revision' else 'Upload bukti pembayaran'}}</h2>
+  {% if o.status=='needs_revision' %}<p class="billing-danger">Pesan admin: {{o.review_note}}</p>{% endif %}
+  <form method="post" action="/settings/upgrade/{{o.id}}/upload" enctype="multipart/form-data" class="grid">
+    <input type="hidden" name="csrf" value="{{billing_token}}">
+    <label>Nama pengirim (sesuai rekening)<input name="sender_name" maxlength="120" required value="{{billing_proofs[0].sender_name if billing_proofs else ''}}"></label>
+    <label>Tanggal transfer<input type="date" name="payment_date" value="{{today}}" max="{{today}}" required></label>
+    <label class="billing-form-full">Bukti transfer (JPG, PNG, WebP, PDF — maks. 5 MB)<input type="file" name="receipt" accept="image/jpeg,image/png,image/webp,application/pdf,.jpg,.jpeg,.png,.webp,.pdf" required></label>
+    <label class="billing-form-full">Catatan / referensi transfer (opsional)<textarea name="note" maxlength="240" rows="2"></textarea></label>
+    <div class="billing-form-full"><button type="submit">Kirim bukti pembayaran</button></div>
+  </form><p class="muted billing-small">Pastikan bukti memperlihatkan nominal dan rekening penerima. Tidak perlu menyertakan informasi rekening lain yang tidak terkait.</p>
+</section>
+{% elif o.status=='review' %}
+<section class="card billing-instructions"><h2>Bukti sudah diterima</h2><p>Dikirim {{billing_time(o.submitted_at)}}. Administrator akan mencocokkan pembayaran dengan mutasi rekening. {{billing_activation_text}}</p><a class="button ghost" href="/settings/upgrade?invoice={{o.id}}" data-billing-refresh="1">Perbarui status</a></section>
+{% endif %}
+{% if billing_proofs %}
+<section class="card"><h2>Riwayat bukti pembayaran</h2><div class="scroll"><table><thead><tr><th>Dikirim</th><th>Pengirim</th><th>Tanggal transfer</th><th>Bukti</th></tr></thead><tbody>{% for p in billing_proofs %}<tr><td>{{billing_time(p.created_at)}}</td><td>{{p.sender_name}}</td><td>{{p.payment_date}}</td><td><a href="/settings/upgrade/{{o.id}}/proof/{{p.id}}" download>Unduh</a></td></tr>{% endfor %}</tbody></table></div></section>
+{% endif %}
+{% endif %}
+<section class="card"><h2>Riwayat invoice PRO</h2><div class="scroll"><table><thead><tr><th>Invoice</th><th>Paket</th><th>Tanggal</th><th>Nominal</th><th>Status</th><th>Aksi</th></tr></thead><tbody>{% for h in billing_history %}<tr><td><a href="/settings/upgrade?invoice={{h.id}}">{{h.number}}</a></td><td>{{billing_plan(h).name}}</td><td>{{billing_time(h.created_at)}}</td><td>{{billing_money(h.amount)}}</td><td><span class="billing-status {{h.status}}">{{billing_status_labels.get(h.status,h.status)}}</span></td><td><a href="/settings/upgrade/{{h.id}}/invoice.pdf" download>PDF</a></td></tr>{% else %}<tr><td colspan="6" class="muted">Belum ada invoice PRO.</td></tr>{% endfor %}</tbody></table></div><p class="muted billing-small">Hubungi {{billing_bank.notify_email}} bila memerlukan bantuan.</p></section>
+{% endif %}

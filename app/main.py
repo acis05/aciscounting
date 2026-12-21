@@ -7,12 +7,12 @@ from fastapi.responses import RedirectResponse, StreamingResponse, Response, HTM
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
-from sqlalchemy import create_engine, Column, Integer, String, ForeignKey, DateTime, Numeric, Text, Boolean, UniqueConstraint, func, or_
-from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy import create_engine, Column, Integer, String, ForeignKey, DateTime, Numeric, Text, Boolean, LargeBinary, UniqueConstraint, func, or_
+from sqlalchemy.orm import declarative_base, sessionmaker, deferred
 from sqlalchemy.exc import IntegrityError
 from app.validation import COA_LABELS, iso_date, numeric, line_warehouse, format_quantity
 from app.replay import ReplayNode, plan_replay
-from app.permissions import APP_VERSION, PRO_PRICE_LABEL, ROLES, MODULES, ACTIONS, doc_module, is_allowed, role_matrix, matrix_from_form, subscription_info, business_today
+from app.permissions import APP_VERSION, PRO_PRICE_IDR, PRO_PRICE_LABEL, PRO_MONTHLY_PRICE_LABEL, ROLES, MODULES, ACTIONS, doc_module, is_allowed, role_matrix, matrix_from_form, subscription_info, business_today
 from argon2 import PasswordHasher
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment
@@ -23,6 +23,10 @@ from html import escape
 from app.financial_reports import report_model, export_xlsx, export_pdf
 from app.party_ledger import party_ledger, party_export_rows
 from app.business_analytics import smart_audit, price_intelligence, cash_bridge, cents
+from app import billing as bill
+from app.dashboard_ui import dashboard_metrics, document_url
+from app.quotas import FREE_LIMITS, MASTER_LABELS, INVOICE_KINDS as QUOTA_INVOICE_KINDS, master_limit, document_quota_error, quota_rows
+from app.contacts import contact_phone, wa_link, contact_matches, USER_WHATSAPP_COLUMN_SQLITE, USER_WHATSAPP_COLUMN_POSTGRES
 
 D=Decimal
 ZERO=D('0.00')
@@ -44,7 +48,7 @@ engine=create_engine(DB,pool_pre_ping=True,connect_args={'check_same_thread':Fal
 Session=sessionmaker(bind=engine,expire_on_commit=False)
 Base=declarative_base(); ph=PasswordHasher()
 class User(Base):
- __tablename__='users';id=Column(Integer,primary_key=True);email=Column(String(200),unique=True,nullable=False);name=Column(String(120));password=Column(String(300));company_id=Column(Integer,ForeignKey('companies.id'));suspended=Column(Boolean,default=False);must_change_password=Column(Boolean,default=False)
+ __tablename__='users';id=Column(Integer,primary_key=True);email=Column(String(200),unique=True,nullable=False);name=Column(String(120));password=Column(String(300));company_id=Column(Integer,ForeignKey('companies.id'));suspended=Column(Boolean,default=False);must_change_password=Column(Boolean,default=False);whatsapp=Column(String(24),nullable=False,default='',server_default='')
 class UsageEvent(Base):
  __tablename__='usage_events';id=Column(Integer,primary_key=True);user_id=Column(Integer,index=True,nullable=False);company_id=Column(Integer,index=True,nullable=False);action=Column(String(40),nullable=False);created_at=Column(DateTime,default=datetime.utcnow,index=True)
 class Company(Base):
@@ -67,6 +71,15 @@ class RoleRule(Base):
  __tablename__='role_rules';id=Column(Integer,primary_key=True);company_id=Column(Integer,index=True);role=Column(String(30));module=Column(String(40));action=Column(String(20));allowed=Column(Boolean,default=False);__table_args__=(UniqueConstraint('company_id','role','module','action'),)
 class PrintTemplate(Base):
  __tablename__='print_templates';id=Column(Integer,primary_key=True);company_id=Column(Integer,index=True);kind=Column(String(20));paper=Column(String(15),default='A4');title=Column(String(100));footer=Column(String(300));logo=Column(Text,default='');settings=Column(Text,default='{}');__table_args__=(UniqueConstraint('company_id','kind'),)
+# Platform subscriptions are separate from each customer's accounting ledger.
+class BillingSettings(Base):
+ __tablename__='billing_settings';id=Column(Integer,primary_key=True);bank_name=Column(String(60),nullable=False);bank_number=Column(String(40),nullable=False);bank_holder=Column(String(180),nullable=False);notify_email=Column(String(200),nullable=False)
+class BillingInvoice(Base):
+ __tablename__='billing_invoices';id=Column(Integer,primary_key=True);company_id=Column(Integer,ForeignKey('companies.id'),index=True,nullable=False);user_id=Column(Integer,ForeignKey('users.id'),nullable=False);number=Column(String(60),unique=True,nullable=False);company_name=Column(String(180),nullable=False);pic_name=Column(String(120),nullable=False);whatsapp=Column(String(24),nullable=False);email=Column(String(200),nullable=False);bank_name=Column(String(60),nullable=False);bank_number=Column(String(40),nullable=False);bank_holder=Column(String(180),nullable=False);notify_email=Column(String(200),nullable=False);amount=Column(Integer,nullable=False);billing_cycle=Column(String(10),nullable=False,default='annual',server_default='annual');status=Column(String(30),index=True,nullable=False,default='awaiting_payment');created_at=Column(DateTime,default=datetime.utcnow,nullable=False);submitted_at=Column(DateTime);reviewed_at=Column(DateTime);review_note=Column(String(500),default='');verified_reference=Column(String(120),unique=True);verified_proof_hash=Column(String(64),unique=True);activation_start=Column(String(10));activation_end=Column(String(10))
+class BillingProof(Base):
+ __tablename__='billing_proofs';id=Column(Integer,primary_key=True);invoice_id=Column(Integer,ForeignKey('billing_invoices.id'),index=True,nullable=False);sender_name=Column(String(120),nullable=False);payment_date=Column(String(10),nullable=False);note=Column(String(240),default='');mime=Column(String(40),nullable=False);extension=Column(String(5),nullable=False);sha256=Column(String(64),index=True,nullable=False);size=Column(Integer,nullable=False);data=deferred(Column(LargeBinary,nullable=False));created_at=Column(DateTime,default=datetime.utcnow,nullable=False)
+class BillingEmail(Base):
+ __tablename__='billing_emails';id=Column(Integer,primary_key=True);invoice_id=Column(Integer,ForeignKey('billing_invoices.id'),index=True,nullable=False);kind=Column(String(30),nullable=False);recipient=Column(String(200),nullable=False);subject=Column(String(240),nullable=False);body=Column(Text,nullable=False);status=Column(String(20),default='queued',nullable=False);created_at=Column(DateTime,default=datetime.utcnow,nullable=False);sent_at=Column(DateTime)
 Base.metadata.create_all(engine)
 # Additive schema migration for PostgreSQL and SQLite; no existing columns removed.
 from sqlalchemy import inspect, text as sqltext
@@ -76,6 +89,19 @@ with engine.begin() as connection:
  for table,col,sql in [('users','suspended','BOOLEAN DEFAULT FALSE'),('users','must_change_password','BOOLEAN DEFAULT FALSE'),('companies','plan',"VARCHAR(10) DEFAULT 'free'"),('companies','pro_until',"VARCHAR(10) DEFAULT ''")]:
   if table in inspect(connection).get_table_names() and col not in {c['name'] for c in inspect(connection).get_columns(table)}:
    connection.execute(sqltext(f'ALTER TABLE {table} ADD COLUMN {col} {sql}'))
+ # Old accounts remain usable and have no WhatsApp until a contact is entered.
+ if 'whatsapp' not in {c['name'] for c in inspect(connection).get_columns('users')}:
+  if connection.dialect.name=='postgresql':
+   connection.execute(sqltext(USER_WHATSAPP_COLUMN_POSTGRES))
+  else:
+   connection.execute(sqltext(USER_WHATSAPP_COLUMN_SQLITE))
+ # All v3.1 invoices were paid/issued for 1 year. Keep their exact amounts and
+ # statuses; the additive default backfills the billing cycle without rewriting entitlement.
+ if 'billing_cycle' not in {c['name'] for c in inspect(connection).get_columns('billing_invoices')}:
+  if connection.dialect.name=='postgresql':
+   connection.execute(sqltext("ALTER TABLE billing_invoices ADD COLUMN IF NOT EXISTS billing_cycle VARCHAR(10) NOT NULL DEFAULT 'annual'"))
+  else:
+   connection.execute(sqltext("ALTER TABLE billing_invoices ADD COLUMN billing_cycle VARCHAR(10) NOT NULL DEFAULT 'annual'"))
  if 'print_templates' in inspect(connection).get_table_names() and 'settings' not in {c['name'] for c in inspect(connection).get_columns('print_templates')}:
   connection.execute(sqltext("ALTER TABLE print_templates ADD COLUMN settings TEXT DEFAULT '{}'"))
 app=FastAPI(title='aciscounting.id',version=APP_VERSION)
@@ -86,8 +112,11 @@ async def friendly_error(req:Request,exc:HTTPException):
  if req.url.path.startswith('/health') or 'application/json' in req.headers.get('accept',''):
   return Response(content=json.dumps({'detail':str(exc.detail)}),status_code=exc.status_code,media_type='application/json')
  message=escape(str(exc.detail))
+ is_quota=exc.status_code==403 and str(exc.detail).startswith(('Batas FREE','Kuota FREE','Batas PRO'))
+ heading='Batas paket tercapai' if is_quota else 'Transaksi belum dapat diproses'
+ suggestion='Data yang sudah tersimpan tetap tersedia. Periksa kapasitas paket di Pengaturan.' if is_quota else 'Periksa data atau pengaturan COA, lalu coba kembali.'
  back=escape(req.headers.get('referer','/'),quote=True)
- return HTMLResponse(f'''<!doctype html><html lang="id"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Informasi Transaksi</title><style>body{{font-family:system-ui;background:#f2f8f4;color:#18392d;padding:30px}}.box{{background:white;border-radius:16px;padding:28px;max-width:540px;margin:9vh auto;box-shadow:0 12px 35px #1232}}a{{display:inline-block;padding:12px 18px;background:#0c8052;color:white;border-radius:9px;text-decoration:none}}</style><div class="box"><h2>Transaksi belum dapat diproses</h2><p>{message}</p><p>Periksa data atau pengaturan COA, lalu coba kembali.</p><a href="{back}">Kembali ke aplikasi</a></div></html>''',status_code=exc.status_code)
+ return HTMLResponse(f'''<!doctype html><html lang="id"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Informasi Transaksi</title><style>body{{font-family:system-ui;background:#f2f8f4;color:#18392d;padding:30px}}.box{{background:white;border-radius:16px;padding:28px;max-width:540px;margin:9vh auto;box-shadow:0 12px 35px #1232}}a{{display:inline-block;padding:12px 18px;background:#0c8052;color:white;border-radius:9px;text-decoration:none}}</style><div class="box"><h2>{heading}</h2><p>{message}</p><p>{suggestion}</p><a href="{back}">Kembali ke aplikasi</a></div></html>''',status_code=exc.status_code)
 
 @app.exception_handler(IntegrityError)
 async def integrity_error(req:Request,exc:IntegrityError):
@@ -100,6 +129,15 @@ async def integrity_error(req:Request,exc:IntegrityError):
  else:
   msg='Data tidak dapat disimpan karena masih terkait dengan data lain atau tidak memenuhi aturan database.'
  return await friendly_error(req,HTTPException(409,msg))
+
+@app.middleware('http')
+async def billing_upload_limit(req:Request,call_next):
+ if req.method=='POST' and req.url.path.startswith('/settings/upgrade/') and req.url.path.endswith('/upload'):
+  try:length=int(req.headers.get('content-length','0'))
+  except ValueError:length=0
+  if length>bill.PROOF_MAX+128*1024:
+   return await friendly_error(req,HTTPException(413,'Bukti pembayaran maksimal 5 MB.'))
+ return await call_next(req)
 
 @app.get('/health')
 def health():return {'status':'ok'}
@@ -116,8 +154,6 @@ def user(req,s):
  if u.must_change_password and req.url.path not in ('/account/password','/logout'):
   raise HTTPException(403,'Password sementara harus diganti terlebih dahulu di /account/password')
  return u
-FREE_LIMITS={'item':20,'customer':30,'supplier':30,'warehouse':1}
-FREE_MONTHLY={'sale':20,'purchase':20,'cash_in':60,'cash_out':60,'bank_in':60,'bank_out':60,'journal':30}
 def is_pro(s,cid):
  c=s.get(Company,cid)
  return bool(c and subscription_info(c.plan,c.pro_until)['plan']=='PRO')
@@ -132,31 +168,31 @@ def lock_company_ledger(s,cid):
  return company
 
 def enforce_master_limit(s,cid,kind,additional=1):
- if is_pro(s,cid):
-  if kind=='item' and (s.query(func.count(Master.id)).filter_by(company_id=cid,kind=kind).scalar() or 0)+additional>2000:raise HTTPException(403,'Batas PRO 2000 barang/jasa')
-  if kind=='warehouse' and (s.query(func.count(Master.id)).filter_by(company_id=cid,kind=kind).scalar() or 0)+additional>3:raise HTTPException(403,'Batas PRO 3 gudang')
-  return
- if kind not in FREE_LIMITS:return
+ plan='PRO' if is_pro(s,cid) else 'FREE'
+ limit=master_limit(plan,kind)
+ if limit is None:return
  current=s.query(func.count(Master.id)).filter_by(company_id=cid,kind=kind).scalar() or 0
- if current+additional>FREE_LIMITS[kind]:raise HTTPException(403,f'Batas FREE {kind}: {FREE_LIMITS[kind]} data. Upgrade PRO untuk menambah.')
+ if current+additional>limit:
+  if plan=='PRO':raise HTTPException(403,'Batas PRO 2000 barang/jasa' if kind=='item' else 'Batas PRO 3 gudang')
+  label=MASTER_LABELS.get(kind,kind)
+  suffix=' Upgrade PRO untuk menambah.' if plan=='FREE' else ''
+  raise HTTPException(403,f'Batas {plan} {label}: {limit} data.{suffix}')
 def enforce_document_limit(s,cid,kind,date_value,exclude_id=None):
- if is_pro(s,cid):
-  if kind in ('sale','purchase'):
-   q=s.query(func.count(Document.id)).filter(Document.company_id==cid,Document.kind.in_(('sale','purchase')),Document.date>=date_value[:7]+'-01',Document.date<=date_value[:7]+'-31')
-   if exclude_id:q=q.filter(Document.id!=exclude_id)
-   count=q.scalar() or 0
-   if count>=1000:raise HTTPException(403,'Batas PRO 1000 faktur/bulan')
-  return
- # Cash/bank quota is shared across all four cash/bank document types.
- if kind in ('cash_in','cash_out','bank_in','bank_out'):
-  kinds=('cash_in','cash_out','bank_in','bank_out');limit=60;label='Kas & Bank'
- elif kind in ('sale','purchase'):
-  kinds=('sale','purchase');limit=20;label='Faktur penjualan/pembelian'
- elif kind=='journal':kinds=('journal',);limit=30;label='Jurnal umum'
- else:return
- q=s.query(func.count(Document.id)).filter(Document.company_id==cid,Document.kind.in_(kinds),Document.date>=date_value[:7]+'-01',Document.date<=(date_value[:7]+'-31'))
- if exclude_id:q=q.filter(Document.id!=exclude_id)
- if (q.scalar() or 0)>=limit:raise HTTPException(403,f'Kuota FREE {label} {limit} transaksi/bulan sudah habis. Upgrade PRO.')
+ # Caller holds the per-company ledger lock, so concurrent requests cannot
+ # both consume the last quota slot. Count document rows, including legacy
+ # drafts, exactly once; exclude opening balances from operational quota.
+ plan='PRO' if is_pro(s,cid) else 'FREE'
+ if plan=='PRO' and kind not in QUOTA_INVOICE_KINDS:return
+ if kind=='opening':return
+ month=date_value[:7]
+ q=s.query(Document.kind,func.count(Document.id)).filter(
+  Document.company_id==cid,Document.date>=month+'-01',Document.date<=month+'-31')
+ if plan=='PRO':q=q.filter(Document.kind.in_(QUOTA_INVOICE_KINDS))
+ else:q=q.filter(Document.kind!='opening')
+ if exclude_id is not None:q=q.filter(Document.id!=exclude_id)
+ counts=dict(q.group_by(Document.kind).all())
+ error=document_quota_error(plan,kind,counts)
+ if error:raise HTTPException(403,error)
 
 def admin_required(req):
  if not req.session.get('platform_admin'):raise HTTPException(403,'Login administrator diperlukan')
@@ -208,7 +244,7 @@ def page(req,s,title,**ctx):
   usage(s,u,'report');s.commit()
  return tpl.TemplateResponse('app.html',{'request':req,'title':title,'user':u,'company':c,'cash':cash,'coa_labels':COA_LABELS,
   'today':business_today().isoformat(),'plan_label':sub['plan'],'pro_until':(c.pro_until if c else ''),'subscription':sub,
-  'app_version':APP_VERSION,'pro_price_label':PRO_PRICE_LABEL,'can':can,'current_role':role,'doc_module':doc_module,**ctx})
+  'app_version':APP_VERSION,'quota_rows':quota_rows(),'pro_price_label':PRO_PRICE_LABEL,'pro_monthly_price_label':PRO_MONTHLY_PRICE_LABEL,'can':can,'current_role':role,'doc_module':doc_module,**ctx})
 ACCOUNTS=[('1000','Kas','cash'),('1010','Bank','bank'),('1100','Piutang Usaha','receivable'),('1200','Persediaan','asset'),('1500','Aset Tetap','asset'),('1590','Akumulasi Penyusutan','contra_asset'),('2000','Hutang Usaha','payable'),('3000','Modal','equity'),('3090','Opening Balance Equity','equity'),('3100','Laba Ditahan','equity'),('4000','Penjualan','income'),('4010','Retur Penjualan','contra_income'),('5000','HPP','cogs'),('6000','Beban Operasional','expense'),('6100','Beban Penyusutan','expense'),('1201','Selisih Persediaan','expense'),('1150','PPN Masukan','asset'),('2100','PPN Keluaran','liability')]
 def seed(s,cid):
  for code,name,typ in ACCOUNTS:s.add(Master(company_id=cid,kind='coa',code=code,name=name,extra=json.dumps({'type':typ,'system_code':code})))
@@ -473,12 +509,12 @@ def record_transaction(s,doc):
 KINDS={'cash_in':'Kas/Bank Masuk','cash_out':'Kas/Bank Keluar','bank_in':'Bank Masuk','bank_out':'Bank Keluar','sale':'Faktur Penjualan','sale_receipt':'Penerimaan Penjualan','sale_return':'Retur Penjualan','purchase':'Faktur Pembelian','purchase_payment':'Pembayaran Pembelian','purchase_return':'Retur Pembelian','transfer':'Transfer Gudang','adjust':'Penyesuaian Persediaan','journal':'Jurnal Umum'}
 MASTER_KINDS={'coa':'COA','customer':'Pelanggan','supplier':'Pemasok','item':'Barang / Jasa','warehouse':'Gudang','unit':'Satuan','salesman':'Salesman'}
 @app.get('/')
-def home(req:Request,s=Depends(db)):
+def home(req:Request,period:str='',s=Depends(db)):
  try:u=user(req,s)
  except HTTPException:return go('/login')
  role,stored=role_permissions(s,u)
  if not is_allowed(role,stored,'dashboard'):return go('/settings/plan')
- cid=u.company_id;today=date.today();month=today.strftime('%Y-%m')
+ cid=u.company_id;today=business_today();month=today.strftime('%Y-%m')
  docs=s.query(Document).filter_by(company_id=cid,status='posted').order_by(Document.date.desc(),Document.id.desc()).all()
  accounts={x.id:x for x in s.query(Master).filter_by(company_id=cid,kind='coa')}
  journals=s.query(Journal).filter_by(company_id=cid).all()
@@ -539,7 +575,32 @@ def home(req:Request,s=Depends(db)):
   if check['url']=='/reports/cashbank':check['url']='/reports/bank'
  health=[check for check in health if is_allowed(role,stored,check['url'].lstrip('/') if check['url']!='/#slow-stock' else 'reports/stock')]
  months=[{'label':f'{m:02d}','sales':float(sum((net(j) for j in journals if typ(j) in ('income','contra_income') and j.date and j.date[:7]==f'{today.year}-{m:02d}'),ZERO))} for m in range(1,13)]
- return page(req,s,'Dashboard',sales=sales,profit=sales-expenses,receivables=receivables,payables=payables,docs=visible_docs[:8],doc_kinds=KINDS,months=months,cash_flow_days=cash_flow_days,top_expenses=top_expenses,profit_month={'income':current_sales,'expenses':current_expenses,'profit':current_sales-current_expenses},overdue_receivables=due['sale'],overdue_payables=due['purchase'],health=health,slow_stock=slow_stock)
+ ui=dashboard_metrics(journals,typ,period,today)
+ pro=is_pro(s,cid)
+ recent=[]
+ for d in visible_docs:
+  if d.kind not in KINDS or d.date[:7]!=ui['period'] or d.date>ui['end']:continue
+  if d.kind in ('transfer','adjust','sale_return','purchase_return') and not pro:continue
+  payload=json.loads(d.payload or '{}')
+  amount=payload.get('amount')
+  if d.kind=='journal':amount=sum((dec(x.get('debit',0)) for x in payload.get('entries',[])),ZERO)
+  recent.append(dict(number=d.number,kind=KINDS[d.kind],date=d.date,party=parties.get(d.party_id,''),amount=dec(amount) if amount is not None and d.kind!='transfer' else None,url=document_url(d)))
+  if len(recent)>=6:break
+ ui['recent']=recent
+ return page(req,s,'Dashboard',ui=ui,sales=sales,profit=sales-expenses,receivables=receivables,payables=payables,docs=visible_docs[:8],doc_kinds=KINDS,months=months,cash_flow_days=cash_flow_days,top_expenses=top_expenses,profit_month={'income':current_sales,'expenses':current_expenses,'profit':current_sales-current_expenses},overdue_receivables=due['sale'],overdue_payables=due['purchase'],health=health,slow_stock=slow_stock)
+@app.get('/ui/search')
+def ui_search(req:Request,q:str='',s=Depends(db)):
+ u=user(req,s);role,stored=role_permissions(s,u)
+ query=q.strip()[:120]
+ if len(query)<2:return JSONResponse({'results':[]},headers={'Cache-Control':'no-store'})
+ pro=is_pro(s,u.company_id)
+ kinds=[k for k in KINDS if is_allowed(role,stored,doc_module(k)) and (pro or k not in ('transfer','adjust','sale_return','purchase_return'))]
+ results=[]
+ if kinds:
+  for d in s.query(Document).filter(Document.company_id==u.company_id,Document.kind.in_(kinds),Document.status=='posted',func.lower(Document.number).contains(query.lower(),autoescape=True)).order_by(Document.date.desc(),Document.id.desc()).limit(12):
+   results.append(dict(label=d.number,description=KINDS[d.kind]+' · '+d.date,url=document_url(d)))
+ return JSONResponse({'results':results},headers={'Cache-Control':'no-store'})
+
 def dashboard_insights(s,cid,today,docs,journals,accounts):
  # Read-only checks: never alter ledger or inventory.
  legacy_pending_count=s.query(Document).filter_by(company_id=cid,status='draft').count()
@@ -658,12 +719,20 @@ async def master_import(req:Request,kind:str,file:UploadFile=File(...),s=Depends
 @app.get('/register')
 def regpage(req:Request,s=Depends(db)):return page(req,s,'Daftar')
 @app.post('/register')
-def register(req:Request,name:str=Form(...),email:str=Form(...),password:str=Form(...),company:str=Form(...),s=Depends(db)):
+def register(req:Request,name:str=Form(...),email:str=Form(...),password:str=Form(...),company:str=Form(...),whatsapp:str=Form(''),s=Depends(db)):
+ # Validate before creating the company or account; never echo a submitted password.
  email=email.lower().strip()
- if len(password)<10:raise HTTPException(400,'Password minimal 10 karakter')
- if not name.strip() or not company.strip():raise HTTPException(400,'Nama dan perusahaan wajib diisi')
- if s.query(User).filter_by(email=email).first():raise HTTPException(400,'Email sudah terdaftar')
- c=Company(name=company[:150]);s.add(c);s.flush();u=User(name=name[:120],email=email,password=ph.hash(password),company_id=c.id);s.add(u);seed(s,c.id);s.flush();usage(s,u,'register');usage(s,u,'login');s.commit();req.session.clear();req.session['uid']=u.id;return go('/')
+ def invalid(message,status=400):
+  response=page(req,s,'Daftar',registration_error=message,registration_values={'name':name[:120],'company':company[:150],'email':email[:200],'whatsapp':whatsapp[:30]})
+  response.status_code=status;response.headers['Cache-Control']='no-store';return response
+ try:
+  phone=bill.whatsapp(whatsapp)
+ except ValueError:
+  return invalid('Isi nomor WhatsApp yang valid, misalnya 081234567890 atau +6281234567890.')
+ if len(password)<10:return invalid('Password minimal 10 karakter.')
+ if not name.strip() or not company.strip():return invalid('Nama dan perusahaan wajib diisi.')
+ if s.query(User).filter_by(email=email).first():return invalid('Email sudah terdaftar.')
+ c=Company(name=company[:150]);s.add(c);s.flush();u=User(name=name[:120],email=email,password=ph.hash(password),company_id=c.id,whatsapp=phone);s.add(u);seed(s,c.id);s.flush();usage(s,u,'register');usage(s,u,'login');s.commit();req.session.clear();req.session['uid']=u.id;return go('/')
 @app.get('/login')
 def loginpage(req:Request,s=Depends(db)):return page(req,s,'Login')
 @app.post('/login')
@@ -1054,10 +1123,149 @@ def plan_page(req:Request,s=Depends(db)):
  u=user(req,s);authorize(s,u,'view','settings/plan')
  return page(req,s,'Informasi Paket & Versi',plan_info=True)
 
+# Billing invoices use signed-session CSRF tokens and a company lock before
+# every state transition. Existing accounting documents are never affected.
+def billing_token(req):
+ if not req.session.get('billing_csrf'):req.session['billing_csrf']=secrets.token_urlsafe(32)
+ return req.session['billing_csrf']
+def billing_csrf(req,token):
+ expected=req.session.get('billing_csrf','')
+ if not expected or not hmac.compare_digest(str(expected).encode(),str(token or '').encode()):
+  raise HTTPException(403,'Form tidak valid atau sesi berubah. Muat ulang halaman.')
+def billing_config(s):
+ cfg=s.get(BillingSettings,1)
+ return {key:getattr(cfg,key) if cfg else val for key,val in bill.BANK_DEFAULT.items()}
+def billing_owner(req,s):
+ u=user(req,s);authorize(s,u,'view','settings/upgrade');owner_required(s,u);return u
+def invoice_owned(s,bid,cid,locked=False):
+ q=s.query(BillingInvoice).filter_by(id=bid,company_id=cid)
+ if locked:q=q.populate_existing().with_for_update()
+ order=q.first()
+ if not order:raise HTTPException(404,'Invoice tidak ditemukan')
+ return order
+def open_invoice(s,cid):
+ return s.query(BillingInvoice).filter(BillingInvoice.company_id==cid,BillingInvoice.status.in_(bill.OPEN_STATUSES)).order_by(BillingInvoice.id.desc()).first()
+def billing_link(order):
+ return '/settings/upgrade?invoice='+str(order.id)
+def billing_admin_link(order):
+ return '/platform-admin/billing/'+str(order.id)
+def billing_message(req,msg):
+ req.session['billing_notice']=msg
+def billing_proofs(s,bid):
+ return s.query(BillingProof).filter_by(invoice_id=bid).order_by(BillingProof.id.desc()).all()
+def invoice_messages(s,bid):
+ return s.query(BillingEmail).filter_by(invoice_id=bid).order_by(BillingEmail.id.desc()).all()
+def billing_url(path):
+ # Fixed canonical app origin; never use the request Host to generate email links.
+ return 'https://app.aciscounting.id'+path
+def queue_billing_email(s,order,kind,recipient,subject,body):
+ e=BillingEmail(invoice_id=order.id,kind=kind,recipient=recipient,subject=subject,body=body,status='queued')
+ s.add(e);s.flush();return e.id
+def deliver_billing_email(s,eid):
+ # Financial state is already committed. Email failure never reverses approvals.
+ e=s.get(BillingEmail,eid)
+ if not e or e.status=='sent':return
+ attachment=None
+ try:
+  order=s.get(BillingInvoice,e.invoice_id)
+  if bill.email_enabled() and e.kind=='invoice':
+   attachment=(order.number+'.pdf',bill.invoice_pdf(order))
+  status=bill.send_email(e.recipient,e.subject,e.body,attachment,'billing-'+order.number+'-'+str(e.id))
+ except Exception:status='failed'
+ try:
+  e.status=status;e.sent_at=datetime.utcnow() if status=='sent' else None;s.commit()
+ except Exception:s.rollback()
+def billing_view(req,s,u,invoice=0):
+ is_owner=role_of(s,u)=='owner'
+ active=open_invoice(s,u.company_id) if is_owner else None
+ order=invoice_owned(s,invoice,u.company_id) if invoice and is_owner else active
+ if invoice and not is_owner:raise HTTPException(403,'Invoice hanya dapat dilihat Owner')
+ history=s.query(BillingInvoice).filter_by(company_id=u.company_id).order_by(BillingInvoice.id.desc()).limit(50).all() if is_owner else []
+ proofs=billing_proofs(s,order.id) if order else []
+ # Expose only statuses of the user's invoice email, not internal admin notices.
+ email_status=next((x.status for x in invoice_messages(s,order.id) if x.kind=='invoice'),None) if order else None
+ ctx=dict(upgrade_info=True,billing_is_owner=is_owner,billing_order=order,billing_active=active,billing_history=history,
+          billing_proofs=proofs,billing_status_labels=bill.STATUS_LABELS,billing_token=billing_token(req),
+          billing_notice=req.session.pop('billing_notice',''),billing_bank=billing_config(s),billing_money=bill.money,
+          billing_time=bill.local_time,billing_activation_text=bill.ACTIVATION_TEXT,billing_email_enabled=bill.email_enabled(),billing_email_status=email_status,billing_plans=bill.PLANS,billing_plan=bill.invoice_plan)
+ response=page(req,s,'Upgrade ke PRO',**ctx);response.headers['Cache-Control']='private, no-store';return response
+
 @app.get('/settings/upgrade')
-def upgrade_page(req:Request,s=Depends(db)):
- u=user(req,s);authorize(s,u,'view','settings/upgrade')
- return page(req,s,'Upgrade ke PRO',upgrade_info=True)
+def upgrade_page(req:Request,invoice:int=0,s=Depends(db)):
+ u=user(req,s);authorize(s,u,'view','settings/upgrade');return billing_view(req,s,u,invoice)
+
+@app.post('/settings/upgrade/create')
+def billing_create(req:Request,csrf:str=Form(...),company_name:str=Form(...),pic_name:str=Form(...),whatsapp:str=Form(...),billing_cycle:str=Form('annual'),s=Depends(db)):
+ u=billing_owner(req,s);billing_csrf(req,csrf)
+ try:selected=bill.plan_info(billing_cycle)
+ except ValueError as e:raise HTTPException(400,str(e))
+ lock_company_ledger(s,u.company_id)
+ active=open_invoice(s,u.company_id)
+ if active:
+  if active.billing_cycle!=billing_cycle:billing_message(req,'Masih ada invoice '+bill.invoice_plan(active)['name']+' yang aktif. Selesaikan atau batalkan invoice belum dibayar sebelum memilih paket lain.')
+  return go(billing_link(active))
+ try:
+  company_name=bill.required_text(company_name,'Nama perusahaan / PT',180)
+  pic_name=bill.required_text(pic_name,'Nama PIC',120);phone=bill.whatsapp(whatsapp);email=bill.email_address(u.email)
+ except ValueError as e:raise HTTPException(400,str(e))
+ if s.query(func.count(BillingInvoice.id)).filter(BillingInvoice.company_id==u.company_id,BillingInvoice.created_at>=datetime.utcnow()-timedelta(days=1)).scalar()>=3:
+  raise HTTPException(429,'Maksimal tiga invoice baru per 24 jam. Silakan hubungi admin bila diperlukan.')
+ cfg=billing_config(s)
+ order=BillingInvoice(company_id=u.company_id,user_id=u.id,number=bill.billing_number(business_today()),company_name=company_name,pic_name=pic_name,whatsapp=phone,email=email,amount=selected['amount'],billing_cycle=billing_cycle,status='awaiting_payment',**cfg)
+ s.add(order);s.flush()
+ eid=queue_billing_email(s,order,'invoice',email,'Invoice '+selected['name']+' '+order.number,
+  'Terima kasih. Invoice '+order.number+' untuk '+order.company_name+' · '+selected['name']+' ('+selected['period']+') senilai '+bill.money(order.amount)+'.\nTransfer ke '+order.bank_name+' '+order.bank_number+' a.n. '+order.bank_holder+'.\nUpload bukti: '+billing_url(billing_link(order))+'\n'+bill.ACTIVATION_TEXT)
+ s.commit();deliver_billing_email(s,eid);billing_message(req,'Invoice berhasil diterbitkan. Unduh invoice dan upload bukti setelah transfer.')
+ return go(billing_link(order))
+
+@app.post('/settings/upgrade/{bid}/upload')
+def billing_upload(req:Request,bid:int,csrf:str=Form(...),sender_name:str=Form(...),payment_date:str=Form(...),note:str=Form(''),receipt:UploadFile=File(...),s=Depends(db)):
+ u=billing_owner(req,s);billing_csrf(req,csrf)
+ try:
+  sender=bill.required_text(sender_name,'Nama pengirim transfer',120)
+  sent_date=transaction_date(payment_date)
+  if sent_date>business_today().isoformat():raise ValueError('Tanggal pembayaran tidak boleh setelah hari ini.')
+  note=str(note or '').strip()[:240]
+  data=receipt.file.read(bill.PROOF_MAX+1);mime,ext,digest=bill.validate_proof(data)
+ except ValueError as e:raise HTTPException(400,str(e))
+ finally:receipt.file.close()
+ lock_company_ledger(s,u.company_id);order=invoice_owned(s,bid,u.company_id,True)
+ if order.status=='review':
+  billing_message(req,'Bukti sudah diterima dan sedang menunggu verifikasi.');return go(billing_link(order))
+ if order.status not in ('awaiting_payment','needs_revision'):raise HTTPException(409,'Invoice tidak menerima bukti pembayaran lagi.')
+ if s.query(func.count(BillingProof.id)).filter_by(invoice_id=order.id).scalar()>=5:raise HTTPException(400,'Maksimal lima unggahan per invoice. Hubungi admin.')
+ proof=BillingProof(invoice_id=order.id,sender_name=sender,payment_date=sent_date,note=note,mime=mime,extension=ext,sha256=digest,size=len(data),data=data)
+ s.add(proof);order.status='review';order.submitted_at=datetime.utcnow();order.review_note='';s.flush()
+ recipient=billing_config(s)['notify_email']
+ eid=queue_billing_email(s,order,'proof',recipient,'Bukti pembayaran baru '+order.number,
+  'Bukti pembayaran '+order.number+' · '+order.company_name+' · '+bill.invoice_plan(order)['name']+' · '+bill.money(order.amount)+' telah diterima.\nTinjau mutasi bank dan verifikasi: '+billing_url(billing_admin_link(order))+'\nBatas target verifikasi 1×24 jam setelah bukti diterima.')
+ s.commit();deliver_billing_email(s,eid);billing_message(req,'Bukti pembayaran berhasil dikirim. Menunggu verifikasi administrator maksimal 1×24 jam setelah bukti diterima, jika pembayaran valid.')
+ return go(billing_link(order))
+
+@app.post('/settings/upgrade/{bid}/cancel')
+def billing_cancel(req:Request,bid:int,csrf:str=Form(...),s=Depends(db)):
+ u=billing_owner(req,s);billing_csrf(req,csrf);lock_company_ledger(s,u.company_id);order=invoice_owned(s,bid,u.company_id,True)
+ if order.status=='cancelled':return go(billing_link(order))
+ # A paid/pending-review invoice is never silently cancelled by a click.
+ if order.status!='awaiting_payment':raise HTTPException(409,'Invoice tidak dapat dibatalkan sendiri setelah bukti dikirim. Hubungi admin.')
+ order.status='cancelled';order.reviewed_at=datetime.utcnow();order.review_note='Dibatalkan oleh pelanggan sebelum upload bukti.'
+ s.commit();billing_message(req,'Invoice dibatalkan. Jangan lakukan transfer untuk invoice ini.');return go(billing_link(order))
+
+@app.get('/settings/upgrade/{bid}/invoice.pdf')
+def billing_invoice_download(req:Request,bid:int,s=Depends(db)):
+ u=billing_owner(req,s);order=invoice_owned(s,bid,u.company_id)
+ return Response(bill.invoice_pdf(order),media_type='application/pdf',headers={'Content-Disposition':f'attachment; filename="{order.number}.pdf"','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'})
+
+def proof_response(s,order,pid):
+ p=s.query(BillingProof).filter_by(id=pid,invoice_id=order.id).first()
+ if not p:raise HTTPException(404,'Bukti pembayaran tidak ditemukan')
+ # Proof is a private DB BLOB. No static/public path or inline execution.
+ return Response(p.data,media_type='application/octet-stream',headers={'Content-Disposition':f'attachment; filename="{order.number}-bukti-{p.id}.{p.extension}"','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'})
+
+@app.get('/settings/upgrade/{bid}/proof/{pid}')
+def billing_customer_proof(req:Request,bid:int,pid:int,s=Depends(db)):
+ u=billing_owner(req,s);order=invoice_owned(s,bid,u.company_id);return proof_response(s,order,pid)
+
 
 @app.get('/settings/cutoff')
 def cutoff_settings(req:Request,s=Depends(db)):
@@ -1877,45 +2085,231 @@ def admin_html(req,s,notice=''):
  companies=s.query(Company).order_by(Company.id.desc()).all()
  users=s.query(User).order_by(User.id.desc()).all();users_by_company={}
  for u in users:users_by_company.setdefault(u.company_id,[]).append(u)
- out=['<!doctype html><html lang="id"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Panel Admin aciscounting.id</title><style>body{font:14px system-ui;background:#f3f7f4;color:#183a2c;margin:0;padding:24px}main{max-width:1150px;margin:auto}header{display:flex;justify-content:space-between}section{background:white;padding:20px;margin:16px 0;border-radius:14px;box-shadow:0 2px 10px #1231}table{width:100%;border-collapse:collapse}th,td{text-align:left;border-bottom:1px solid #ddd;padding:9px}button,input{padding:8px;border-radius:6px}button{background:#087f51;color:white;border:0;cursor:pointer}form{display:inline-block;margin:3px}.muted{color:#65786d}.danger{background:#a33}.scroll{overflow:auto}</style><main><header><h1>Panel Admin aciscounting.id</h1><form action="/platform-admin/logout" method="post"><button>Keluar</button></form></header><p class="muted">Aktivasi PRO manual · '+PRO_PRICE_LABEL+'/tahun · Akun baru otomatis FREE</p>']
+ out=['<!doctype html><html lang="id"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Panel Admin aciscounting.id</title><style>body{font:14px system-ui;background:#f3f7f4;color:#183a2c;margin:0;padding:24px}main{max-width:1150px;margin:auto}header{display:flex;justify-content:space-between}section{background:white;padding:20px;margin:16px 0;border-radius:14px;box-shadow:0 2px 10px #1231}table{width:100%;border-collapse:collapse}th,td{text-align:left;border-bottom:1px solid #ddd;padding:9px}button,input{padding:8px;border-radius:6px}button{background:#087f51;color:white;border:0;cursor:pointer}form{display:inline-block;margin:3px}.muted{color:#65786d}.danger{background:#a33}.scroll{overflow:auto}</style><main><header><h1>Panel Admin aciscounting.id</h1><form action="/platform-admin/logout" method="post"><button>Keluar</button></form></header><p class="muted">Aktivasi PRO manual · '+PRO_MONTHLY_PRICE_LABEL+'/bulan · '+PRO_PRICE_LABEL+'/tahun · Akun baru otomatis FREE</p>']
  if notice:out.append('<section>'+escape(notice)+'</section>')
+ counts=billing_counts(s)
+ out.append(f'<section><h2>Billing &amp; Subscription</h2><p><strong id="billing-review-count">{counts["pending"]}</strong> bukti pembayaran menunggu verifikasi · <strong id="billing-overdue-count">{counts["overdue"]}</strong> melampaui target 24 jam</p><a href="/platform-admin/billing" style="display:inline-block;background:#087f51;color:white;padding:10px 14px;border-radius:8px;text-decoration:none">Buka Monitoring Pembayaran</a></section><script src="/static/billing-admin.js?v=33"></script>')
  events,audits=monitoring(s)
  active=sum(bool(last_seen(events,audits,u.id) and last_seen(events,audits,u.id)>=datetime.utcnow()-timedelta(days=7)) for u in users)
  pro=sum(is_pro(s,c.id) for c in companies)
  out.append(f'<section><h2>Ringkasan penggunaan</h2><p>Total pengguna: <b>{len(users)}</b> · Perusahaan FREE: <b>{len(companies)-pro}</b> · PRO: <b>{pro}</b> · Pengguna aktif tercatat 7 hari: <b>{active}</b></p></section>')
+ with_phone=sum(bool(contact_phone(u.whatsapp)) for u in users)
+ out.append(f'<section><h2>Kontak Pendaftar</h2><p><b>{with_phone}</b> pengguna memiliki nomor WhatsApp · <b>{len(users)-with_phone}</b> belum diisi</p><a href="/platform-admin/contacts" style="display:inline-block;background:#087f51;color:white;padding:10px 14px;border-radius:8px;text-decoration:none">Kelola Kontak Pendaftar</a></section>')
  out.append('<section class="scroll"><table><tr><th>Perusahaan</th><th>Pengguna</th><th>Paket</th><th>PRO sampai</th><th>Tindakan</th></tr>')
  for c in companies:
   plan='PRO' if is_pro(s,c.id) else 'FREE'
   out.append('<tr><td>'+escape(c.name)+'<br><small>#'+str(c.id)+'</small></td><td>')
   for u in users_by_company.get(c.id,[]):
    out.append('<div>'+escape(u.email)+' — '+escape(u.name or '')+(' (SUSPEND)' if u.suspended else '')+'<br>')
+   phone=contact_phone(u.whatsapp)
+   if phone:out.append('<div style="margin:5px 0">WhatsApp: <a href="'+escape(wa_link(phone),quote=True)+'" target="_blank" rel="noopener noreferrer">'+escape(phone)+'</a></div>')
+   else:out.append('<div class="muted">WhatsApp: Belum diisi</div>')
    out.append('<p>Login: '+usage_time(events.get(u.id,{}).get('login',(None,None))[1])+'<br>Aktivitas: '+usage_time(last_seen(events,audits,u.id))+'<br><a href="/platform-admin/user/'+str(u.id)+'/activity">Detail Aktivitas</a></p>')
    out.append('<form method="post" action="/platform-admin/user/'+str(u.id)+'/reset"><button>Reset Password</button></form>')
    out.append('<form method="post" action="/platform-admin/user/'+str(u.id)+'/suspend"><button class="danger">'+('Aktifkan' if u.suspended else 'Suspend')+'</button></form></div>')
   out.append('</td><td>'+plan+'</td><td>'+escape(c.pro_until or '-')+'</td><td>')
-  out.append('<form method="post" action="/platform-admin/company/'+str(c.id)+'/pro"><button>Aktivasi / Perpanjang PRO 1 Tahun</button></form>')
+  active_bill=open_invoice(s,c.id)
+  if active_bill:out.append('<a href="/platform-admin/billing/'+str(active_bill.id)+'">Verifikasi invoice '+escape(active_bill.number)+'</a>')
+  else:out.append('<form method="post" action="/platform-admin/company/'+str(c.id)+'/pro" onsubmit="return confirm(&quot;Aktivasi khusus tanpa invoice pembayaran? Pilihan paket akan menambah masa berlaku.&quot;)"><input type="hidden" name="csrf" value="'+escape(billing_token(req))+'"><button name="billing_cycle" value="monthly">Aktifkan 1 bulan</button> <button name="billing_cycle" value="annual">Aktifkan 1 tahun</button><small style="display:block">Manual, tanpa invoice</small></form>')
   out.append('<form method="post" action="/platform-admin/company/'+str(c.id)+'/free"><button class="danger">Ubah ke FREE</button></form></td></tr>')
  out.append('</table></section></main></html>')
- return HTMLResponse(''.join(out))
+ return HTMLResponse(''.join(out),headers={'Cache-Control':'private, no-store','Referrer-Policy':'no-referrer'})
+def billing_counts(s):
+ q=s.query(BillingInvoice).filter_by(status='review')
+ pending=q.count();overdue=q.filter(BillingInvoice.submitted_at<=datetime.utcnow()-timedelta(hours=24)).count()
+ month=business_today().replace(day=1)
+ month_utc=datetime.combine(month,datetime.min.time())-timedelta(hours=7)
+ approved=s.query(func.count(BillingInvoice.id),func.coalesce(func.sum(BillingInvoice.amount),0)).filter(BillingInvoice.status=='approved',BillingInvoice.reviewed_at>=month_utc).one()
+ return dict(pending=pending,overdue=overdue,approved=approved[0],approved_amount=approved[1],
+             awaiting=s.query(BillingInvoice).filter_by(status='awaiting_payment').count(),
+             revision=s.query(BillingInvoice).filter_by(status='needs_revision').count())
+
+def admin_billing_page(req,s,**ctx):
+ admin_required(req)
+ response=tpl.TemplateResponse('admin_billing.html',dict(request=req,counts=billing_counts(s),csrf=billing_token(req),
+  cfg=billing_config(s),status_labels=bill.STATUS_LABELS,money=bill.money,ftime=bill.local_time,overdue=bill.due_review,
+  email_enabled=bill.email_enabled(),email_provider=bill.email_provider(),plans=bill.PLANS,invoice_plan=bill.invoice_plan,notice=req.session.pop('billing_notice',''),**ctx))
+ response.headers['Cache-Control']='private, no-store';return response
+
+@app.get('/platform-admin/billing')
+def admin_billing(req:Request,status:str='review',cycle:str='all',s=Depends(db)):
+ admin_required(req)
+ if status!='all' and status not in bill.STATUS_LABELS:raise HTTPException(400,'Status tidak valid')
+ if cycle!='all' and cycle not in bill.PLANS:raise HTTPException(400,'Paket tidak valid')
+ q=s.query(BillingInvoice)
+ if status!='all':q=q.filter_by(status=status)
+ if cycle!='all':q=q.filter_by(billing_cycle=cycle)
+ orders=q.order_by(BillingInvoice.id.desc()).limit(100).all()
+ return admin_billing_page(req,s,orders=orders,selected_status=status,selected_cycle=cycle)
+
+@app.get('/platform-admin/billing/count')
+def admin_billing_count(req:Request,s=Depends(db)):
+ admin_required(req);counts=billing_counts(s)
+ return JSONResponse(counts,headers={'Cache-Control':'private, no-store'})
+
+@app.post('/platform-admin/billing/settings')
+def admin_billing_settings(req:Request,csrf:str=Form(...),bank_name:str=Form(...),bank_number:str=Form(...),bank_holder:str=Form(...),notify_email:str=Form(...),s=Depends(db)):
+ admin_required(req);admin_post_origin(req);billing_csrf(req,csrf)
+ try:
+  values=dict(bank_name=bill.required_text(bank_name,'Nama bank',60),bank_number=bill.bank_number(bank_number),bank_holder=bill.required_text(bank_holder,'Nama pemilik rekening',180),notify_email=bill.email_address(notify_email))
+ except ValueError as e:raise HTTPException(400,str(e))
+ cfg=s.get(BillingSettings,1)
+ if not cfg:cfg=BillingSettings(id=1,**values);s.add(cfg)
+ else:
+  for k,v in values.items():setattr(cfg,k,v)
+ s.commit();billing_message(req,'Pengaturan rekening untuk invoice baru berhasil disimpan. Invoice lama tetap menggunakan rekening yang tercetak.')
+ return go('/platform-admin/billing')
+
+def admin_order(s,bid):
+ order=s.get(BillingInvoice,bid)
+ if not order:raise HTTPException(404,'Invoice tidak ditemukan')
+ return order
+
+@app.post('/platform-admin/billing/test-email')
+def admin_billing_test_email(req:Request,csrf:str=Form(...),s=Depends(db)):
+ admin_required(req);admin_post_origin(req);billing_csrf(req,csrf)
+ if not bill.email_enabled():
+  billing_message(req,'Email belum dikonfigurasi. Tambahkan BILLING_RESEND_API_KEY dan BILLING_FROM_EMAIL di Railway.');return go('/platform-admin/billing')
+ now=int(datetime.now().timestamp())
+ previous=int(req.session.get('billing_email_test_at',0) or 0)
+ if now-previous<60:raise HTTPException(429,'Tunggu 60 detik sebelum mencoba kembali.')
+ req.session['billing_email_test_at']=now
+ recipient=billing_config(s)['notify_email']
+ status=bill.send_email(recipient,'Tes notifikasi Aciscounting','Jika email ini diterima, konfigurasi email Billing aktif. Notifikasi bukti pembayaran akan dikirim otomatis setelah bukti berhasil tersimpan.',None,'billing-test-'+secrets.token_hex(12))
+ billing_message(req,('Email tes diterima penyedia untuk '+recipient+'. Periksa Inbox/Spam untuk memastikan email sampai.' if status=='sent' else 'Email tes gagal. Periksa konfigurasi Railway, API key, dan domain pengirim.'))
+ return go('/platform-admin/billing')
+
+@app.get('/platform-admin/billing/{bid}')
+def admin_billing_detail(req:Request,bid:int,s=Depends(db)):
+ admin_required(req);order=admin_order(s,bid)
+ proofs=billing_proofs(s,bid);latest=proofs[0] if proofs else None
+ duplicate=bool(latest and s.query(BillingInvoice.id).filter(BillingInvoice.id!=bid,BillingInvoice.verified_proof_hash==latest.sha256).first())
+ emails=invoice_messages(s,bid)
+ retryable=set()
+ for e in emails:
+  if e.status=='sent':continue
+  if e.kind=='invoice' and order.status=='awaiting_payment':retryable.add(e.id)
+  elif e.kind=='proof' and order.status=='review' and e.id==next((x.id for x in emails if x.kind=='proof'),None):retryable.add(e.id)
+  elif e.kind=='review_result' and order.status!='review' and e.id==next((x.id for x in emails if x.kind=='review_result'),None):retryable.add(e.id)
+ return admin_billing_page(req,s,order=order,billing_company=s.get(Company,order.company_id),proofs=proofs,latest=latest,duplicate=duplicate,emails=emails,retryable=retryable)
+
+@app.get('/platform-admin/billing/{bid}/invoice.pdf')
+def admin_invoice_pdf(req:Request,bid:int,s=Depends(db)):
+ admin_required(req);order=admin_order(s,bid)
+ return Response(bill.invoice_pdf(order),media_type='application/pdf',headers={'Content-Disposition':f'attachment; filename="{order.number}.pdf"','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'})
+
+@app.get('/platform-admin/billing/{bid}/proof/{pid}')
+def admin_download_proof(req:Request,bid:int,pid:int,s=Depends(db)):
+ admin_required(req);return proof_response(s,admin_order(s,bid),pid)
+
+@app.post('/platform-admin/billing/{bid}/review')
+def admin_billing_review(req:Request,bid:int,csrf:str=Form(...),decision:str=Form(...),proof_id:int=Form(...),
+                         bank_reference:str=Form(''),confirmed:str=Form(''),review_note:str=Form(''),s=Depends(db)):
+ admin_required(req);admin_post_origin(req);billing_csrf(req,csrf)
+ first=admin_order(s,bid);company=lock_company_ledger(s,first.company_id);order=invoice_owned(s,bid,first.company_id,True)
+ if order.status=='approved' and decision=='approve':
+  billing_message(req,'Invoice sudah disetujui sebelumnya. Masa PRO tidak ditambahkan lagi.');return go(billing_admin_link(order))
+ if order.status!='review':raise HTTPException(409,'Invoice tidak sedang menunggu verifikasi.')
+ latest=s.query(BillingProof).filter_by(invoice_id=bid).order_by(BillingProof.id.desc()).first()
+ if not latest or latest.id!=proof_id:raise HTTPException(409,'Bukti pembayaran berubah. Muat ulang dan periksa bukti terbaru.')
+ if decision=='approve':
+  if confirmed!='yes':raise HTTPException(400,'Centang konfirmasi setelah mencocokkan bukti dengan mutasi rekening.')
+  try:ref=bill.reference(bank_reference)
+  except ValueError as e:raise HTTPException(400,str(e))
+  if s.query(BillingInvoice.id).filter(BillingInvoice.id!=bid,or_(BillingInvoice.verified_reference==ref,BillingInvoice.verified_proof_hash==latest.sha256)).first():
+   raise HTTPException(409,'Referensi mutasi atau file bukti sudah digunakan untuk invoice lain. Periksa bank; jangan aktifkan dua kali.')
+  try:start,expiry=bill.subscription_period(company.plan,company.pro_until,business_today(),order.billing_cycle)
+  except ValueError as e:raise HTTPException(400,str(e))
+  company.plan='pro';company.pro_until=expiry.isoformat()
+  order.status='approved';order.activation_start=start.isoformat();order.activation_end=expiry.isoformat()
+  order.verified_reference=ref;order.verified_proof_hash=latest.sha256;order.review_note='Pembayaran diverifikasi administrator.'
+  subject='PRO berhasil diaktifkan '+order.number
+  body='Pembayaran '+order.number+' ('+bill.invoice_plan(order)['name']+') telah diverifikasi. Masa PRO ditambahkan '+order.activation_start+' s.d. '+order.activation_end+'.\n'+billing_url(billing_link(order))
+ elif decision in ('revision','cancel'):
+  try:reason=bill.required_text(review_note,'Alasan verifikasi',500)
+  except ValueError as e:raise HTTPException(400,str(e))
+  order.status='needs_revision' if decision=='revision' else 'cancelled';order.review_note=reason
+  subject=('Perbaiki bukti pembayaran ' if decision=='revision' else 'Invoice dibatalkan ')+order.number
+  body=subject+'\n'+reason+'\n'+billing_url(billing_link(order))
+ else:raise HTTPException(400,'Keputusan verifikasi tidak valid.')
+ order.reviewed_at=datetime.utcnow()
+ eid=queue_billing_email(s,order,'review_result',order.email,subject,body)
+ try:s.commit()
+ except IntegrityError:
+  s.rollback();raise HTTPException(409,'Referensi mutasi atau bukti sudah digunakan. Tidak ada masa PRO yang ditambahkan.')
+ deliver_billing_email(s,eid);billing_message(req,'Verifikasi berhasil disimpan. '+('PRO aktif sampai '+order.activation_end+'.' if decision=='approve' else 'Status invoice telah diperbarui.'))
+ return go(billing_admin_link(order))
+
+@app.post('/platform-admin/billing/{bid}/email/{eid}/retry')
+def admin_billing_email_retry(req:Request,bid:int,eid:int,csrf:str=Form(...),s=Depends(db)):
+ admin_required(req);admin_post_origin(req);billing_csrf(req,csrf);order=admin_order(s,bid)
+ e=s.query(BillingEmail).filter_by(invoice_id=bid,id=eid).first()
+ if not e:raise HTTPException(404,'Notifikasi tidak ditemukan')
+ # Do not resend outdated invoice/proof or review status; initial send is optional.
+ if e.status=='sent':raise HTTPException(409,'Email ini sudah dikirim.')
+ if not bill.email_enabled():raise HTTPException(400,'Email otomatis belum dikonfigurasi.')
+ if e.kind=='invoice' and order.status!='awaiting_payment' or e.kind=='proof' and order.status!='review':
+  raise HTTPException(409,'Notifikasi lama tidak sesuai status invoice saat ini.')
+ if e.kind=='proof' and e.id!=s.query(func.max(BillingEmail.id)).filter_by(invoice_id=bid,kind='proof').scalar():
+  raise HTTPException(409,'Notifikasi bukti ini sudah tidak terbaru.')
+ if e.kind=='review_result' and (order.status=='review' or e.id!=s.query(func.max(BillingEmail.id)).filter_by(invoice_id=bid,kind='review_result').scalar()):
+  raise HTTPException(409,'Notifikasi hasil verifikasi ini sudah tidak terbaru.')
+ deliver_billing_email(s,eid);billing_message(req,'Status pengiriman email: '+str(e.status)+'.');return go(billing_admin_link(order))
+
+
+@app.get('/platform-admin/contacts')
+def admin_contacts(req:Request,q:str='',status:str='all',s=Depends(db)):
+ admin_required(req)
+ q=q.strip()[:120]
+ if status not in ('all','filled','missing'):raise HTTPException(400,'Filter kontak tidak valid.')
+ companies={c.id:c for c in s.query(Company).all()}
+ member_ids={r.user_id for r in s.query(MemberRole).all()}
+ registered={uid:first for uid,first in s.query(UsageEvent.user_id,func.min(UsageEvent.created_at)).filter_by(action='register').group_by(UsageEvent.user_id)}
+ rows=[];filled=0;total=0
+ for u in s.query(User).order_by(User.id.desc()).all():
+  total+=1
+  company=companies.get(u.company_id);name=company.name if company else '—'
+  phone=contact_phone(u.whatsapp)
+  filled+=bool(phone)
+  if (status=='filled' and not phone) or (status=='missing' and phone):continue
+  if not contact_matches(q,u.name,u.email,name,phone):continue
+  plan=subscription_info(company.plan,company.pro_until)['plan'] if company else '—'
+  rows.append(dict(id=u.id,name=u.name,email=u.email,company=name,phone=phone,link=wa_link(phone),plan=plan,
+   account_type='Anggota tim' if u.id in member_ids else 'Owner',registered=usage_time(registered.get(u.id)),suspended=u.suspended))
+ response=tpl.TemplateResponse('admin_contacts.html',dict(request=req,rows=rows,q=q,status=status,total=total,filled=filled,
+  csrf=billing_token(req),notice=req.session.pop('contacts_notice','')))
+ response.headers['Cache-Control']='private, no-store';response.headers['Referrer-Policy']='no-referrer';return response
+
+@app.post('/platform-admin/user/{uid}/whatsapp')
+def admin_update_whatsapp(req:Request,uid:int,csrf:str=Form(...),whatsapp:str=Form(''),s=Depends(db)):
+ admin_required(req);admin_post_origin(req);billing_csrf(req,csrf)
+ u=s.get(User,uid)
+ if not u:raise HTTPException(404,'Pengguna tidak ditemukan')
+ try:phone=bill.whatsapp(whatsapp)
+ except ValueError:
+  req.session['contacts_notice']='Nomor tidak valid. Gunakan 08..., 62..., atau +62...; nomor lama tidak diubah.'
+  return go('/platform-admin/contacts')
+ u.whatsapp=phone;s.commit()
+ req.session['contacts_notice']='Nomor WhatsApp pengguna berhasil disimpan.'
+ return go('/platform-admin/contacts')
+
 @app.get('/platform-admin')
 def platform_admin(req:Request,s=Depends(db)):return admin_html(req,s)
 @app.post('/platform-admin/company/{cid}/pro')
-def admin_activate_pro(req:Request,cid:int,s=Depends(db)):
- admin_required(req);admin_post_origin(req)
- c=s.get(Company,cid)
- if not c:raise HTTPException(404)
- today=business_today()
- try:base=max(today,date.fromisoformat(c.pro_until)) if c.plan=='pro' and c.pro_until else today
- except (ValueError,TypeError):base=today
- # One year from the activation/renewal baseline; leap day is handled.
- try:expires=base.replace(year=base.year+1)
- except ValueError:expires=base.replace(year=base.year+1,day=28)
+def admin_activate_pro(req:Request,cid:int,billing_cycle:str=Form('annual'),csrf:str=Form(...),s=Depends(db)):
+ admin_required(req);admin_post_origin(req);billing_csrf(req,csrf)
+ try:bill.plan_info(billing_cycle)
+ except ValueError as e:raise HTTPException(400,str(e))
+ c=lock_company_ledger(s,cid)
+ pending=open_invoice(s,cid)
+ if pending:return go(billing_admin_link(pending))
+ # Existing manual activation remains available for legacy/offline grants.
+ _,expires=bill.subscription_period(c.plan,c.pro_until,business_today(),billing_cycle)
  c.plan='pro';c.pro_until=expires.isoformat();s.commit();return go('/platform-admin')
 @app.post('/platform-admin/company/{cid}/free')
 def admin_downgrade(req:Request,cid:int,s=Depends(db)):
  admin_required(req);admin_post_origin(req)
- c=s.get(Company,cid)
- if not c:raise HTTPException(404)
+ c=lock_company_ledger(s,cid)
  c.plan='free';c.pro_until='';s.commit();return go('/platform-admin')
 @app.post('/platform-admin/user/{uid}/suspend')
 def admin_suspend(req:Request,uid:int,s=Depends(db)):
