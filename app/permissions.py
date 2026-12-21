@@ -5,7 +5,7 @@ are consulted only if that module/action has no new explicit rule.
 """
 from datetime import date, datetime, timezone, timedelta
 
-APP_VERSION = '3.6.1'
+APP_VERSION = '3.6.2'
 PRO_PRICE_IDR = 388000
 PRO_MONTHLY_PRICE_IDR = 49000
 PRO_PRICE_LABEL = 'Rp'+f'{PRO_PRICE_IDR:,}'.replace(',','.')

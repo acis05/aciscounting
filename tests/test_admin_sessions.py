@@ -58,6 +58,7 @@ class AdminSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(m.admin.config['https_only'])
         self.assertNotEqual(m.customer.config['secret_key'],m.admin.config['secret_key'])
         self.assertIn((b'cache-control',b'private, no-store'),headers)
+        self.assertIn((b'referrer-policy',b'strict-origin'),headers)
         self.assertFalse(any(k==b'set-cookie' for k,v in headers))
         _,scope,headers=await self.dispatch('/login',cookies,{'uid':13})
         self.assertEqual(scope['session'],{'uid':13})

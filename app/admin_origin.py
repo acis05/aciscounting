@@ -6,6 +6,7 @@ Explicit custom HTTPS domains and the service's Railway-generated domain
 may be configured. Development loopback is permitted only with secure
 cookies disabled and exact matching request origin.
 """
+import hmac
 import ipaddress
 import re
 from urllib.parse import urlsplit
@@ -62,18 +63,52 @@ def allowed_origins(environ, request_base_origin=None):
     return allowed
 
 def origin_verdict(headers, environ, request_base_origin=None):
-    """Return 'trusted', 'missing' (require CSRF), or 'untrusted' (always reject).
+    """Classify the browser source; every POST separately requires CSRF.
 
-    Present but empty/malformed/null Origin is not treated as missing.
-    A Referer may establish source origin only when Origin is absent.
+    HTML form POSTs can legitimately send Origin: null due to a referrer
+    policy or browser privacy controls. Treat that opaque origin like an
+    absent origin, never like an allowlisted one. A foreign explicit origin
+    (or contradictory Referer/fetch metadata on an opaque request) is denied.
     """
     allowed=allowed_origins(environ,request_base_origin)
     origin=headers.get('origin')
-    if origin is not None:
+    if origin is not None and origin != 'null':
         return 'trusted' if normalize_origin(origin) in allowed else 'untrusted'
-    referer=headers.get('referer')
-    if referer is not None:
-        return 'trusted' if normalize_origin(referer,referer=True) in allowed else 'untrusted'
     if headers.get('sec-fetch-site','').lower() in ('cross-site','same-site'):
         return 'untrusted'
+    referer=headers.get('referer')
+    if referer is not None:
+        if normalize_origin(referer,referer=True) not in allowed:
+            return 'untrusted'
+        if origin is None:
+            return 'trusted'
     return 'missing'
+
+def admin_request_error(headers, environ, request_base_origin, expected_csrf, provided_csrf):
+    """Return an error category, or None only for an origin + token that pass.
+
+    Origin validation never replaces the signed-session CSRF token, including
+    on login. Even an allowlisted Origin cannot authorize a tokenless POST.
+    """
+    if origin_verdict(headers,environ,request_base_origin)=='untrusted':
+        return 'origin'
+    if not isinstance(expected_csrf,str) or not expected_csrf or not isinstance(provided_csrf,str):
+        return 'csrf'
+    if not hmac.compare_digest(expected_csrf.encode('utf-8'),provided_csrf.encode('utf-8')):
+        return 'csrf'
+    return None
+
+def origin_diagnostics(headers):
+    """Safe diagnostics: no URL paths, query strings, raw headers or cookies."""
+    origin=headers.get('origin')
+    if origin is None:
+        referer=headers.get('referer')
+        source='tidak dikirim' if referer is None else 'Referer '+(normalize_origin(referer,referer=True) or 'tidak valid')
+    elif origin=='null':
+        source='null'
+    else:
+        source=normalize_origin(origin) or 'tidak valid'
+    fetch_site=headers.get('sec-fetch-site','').lower()
+    if fetch_site not in ('same-origin','same-site','cross-site','none'):
+        fetch_site='tidak dikirim / tidak dikenal'
+    return f'Asal: {source}; tipe permintaan: {fetch_site}.'

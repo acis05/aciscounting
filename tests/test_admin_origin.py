@@ -1,6 +1,8 @@
 """Regression for Railway HTTPS termination and strict origin allowlisting."""
+import ast
+from pathlib import Path
 import unittest
-from app.admin_origin import CANONICAL_ORIGIN, normalize_origin, allowed_origins, origin_verdict
+from app.admin_origin import CANONICAL_ORIGIN, normalize_origin, allowed_origins, origin_verdict, admin_request_error, origin_diagnostics
 from app.admin_sessions import admin_credential_tag
 
 class OriginPolicyTests(unittest.TestCase):
@@ -23,7 +25,7 @@ class OriginPolicyTests(unittest.TestCase):
 
     def test_malicious_domain_and_proxy_header_forgery(self):
         env={'COOKIE_SECURE':'true'}
-        for origin in ('https://evil.invalid','https://app.aciscounting.id.evil.invalid','https://evil-aciscounting.id','https://app.aciscounting.id@evil.invalid','https://evil.invalid@app.aciscounting.id','https://app.aciscounting.id\\evil.invalid','https://app.aciscounting.id/fake','https://app.aciscounting.id?fake','null','','https://app.aciscounting.id:invalid','https://app.aciscounting.id, https://evil.invalid'):
+        for origin in ('https://evil.invalid','https://app.aciscounting.id.evil.invalid','https://evil-aciscounting.id','https://app.aciscounting.id@evil.invalid','https://evil.invalid@app.aciscounting.id','https://app.aciscounting.id\\evil.invalid','https://app.aciscounting.id/fake','https://app.aciscounting.id?fake','','https://app.aciscounting.id:invalid','https://app.aciscounting.id, https://evil.invalid'):
             h={'origin':origin,'x-forwarded-host':'app.aciscounting.id','x-forwarded-proto':'https','host':'app.aciscounting.id'}
             self.assertEqual(origin_verdict(h,env),'untrusted',origin)
         self.assertEqual(origin_verdict({'origin':'https://evil.invalid','host':'evil.invalid','x-forwarded-host':'evil.invalid','x-forwarded-proto':'https'},env,'https://evil.invalid'),'untrusted')
@@ -37,6 +39,54 @@ class OriginPolicyTests(unittest.TestCase):
         self.assertEqual(origin_verdict({'sec-fetch-site':'cross-site'},env),'untrusted')
         self.assertEqual(origin_verdict({'sec-fetch-site':'same-site'},env),'untrusted')
         self.assertEqual(origin_verdict({'sec-fetch-site':'same-origin'},env),'missing')
+
+    def test_form_post_privacy_policy_regression(self):
+        env={'COOKIE_SECURE':'true'}
+        base='http://internal.railway:8080'
+        token='test-valid-session-token'
+        for headers in ({'origin':'null','sec-fetch-site':'same-origin'},
+                        {'origin':'null'},
+                        {'origin':'null','referer':CANONICAL_ORIGIN},
+                        {'sec-fetch-site':'same-origin'}, {},
+                        {'origin':CANONICAL_ORIGIN,'sec-fetch-site':'same-origin'}):
+            self.assertIsNone(admin_request_error(headers,env,base,token,token),headers)
+            for wrong in ('','bad',None):
+                self.assertEqual(admin_request_error(headers,env,base,token,wrong),'csrf',headers)
+            self.assertEqual(admin_request_error(headers,env,base,'',token),'csrf')
+        for headers in ({'origin':'null','sec-fetch-site':'cross-site'},
+                        {'origin':'null','sec-fetch-site':'same-site'},
+                        {'origin':'null','referer':'https://foreign.example/form'},
+                        {'origin':'https://foreign.example','referer':CANONICAL_ORIGIN},
+                        {'origin':''}):
+            self.assertEqual(admin_request_error(headers,env,base,token,token),'origin',headers)
+        self.assertEqual(origin_verdict({'origin':'null'},env,base),'missing')
+
+    def test_diagnostics_exclude_sensitive_values(self):
+        msg=origin_diagnostics({'referer':'https://foreign.example/private/path?secret=xyz#token','cookie':'SECRET','sec-fetch-site':'cross-site'})
+        self.assertIn('https://foreign.example',msg)
+        self.assertIn('cross-site',msg)
+        for sensitive in ('private','xyz','token','SECRET'):
+            self.assertNotIn(sensitive,msg)
+        self.assertIn('tidak valid',origin_diagnostics({'origin':'https://secret:password@foreign.example'}))
+
+    def test_every_admin_post_uses_the_same_guard(self):
+        root=Path(__file__).resolve().parents[1]
+        tree=ast.parse((root/'app/main.py').read_text())
+        routes=[]
+        for node in tree.body:
+            if not isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)):
+                continue
+            for dec in node.decorator_list:
+                if (isinstance(dec,ast.Call) and isinstance(dec.func,ast.Attribute)
+                    and dec.func.attr=='post' and dec.args
+                    and isinstance(dec.args[0],ast.Constant)
+                    and str(dec.args[0].value).startswith('/platform-admin/')):
+                    routes.append(node.name)
+                    self.assertTrue(any(isinstance(n,ast.Call) and isinstance(n.func,ast.Name)
+                        and n.func.id=='admin_post_origin' for n in ast.walk(node)),node.name)
+        self.assertEqual(len(routes),11)
+        for template in (root/'app/templates').glob('admin_*.html'):
+            self.assertNotIn('no-referrer',template.read_text(),template.name)
 
     def test_loopback_development_not_public_http(self):
         env={'COOKIE_SECURE':'false'}

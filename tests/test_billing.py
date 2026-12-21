@@ -7,7 +7,7 @@ from app.permissions import APP_VERSION,PRO_PRICE_IDR
 
 class BillingTests(unittest.TestCase):
     def test_constants_user_provided(self):
-        self.assertEqual(APP_VERSION,'3.6.1')
+        self.assertEqual(APP_VERSION,'3.6.2')
         self.assertEqual(PRO_PRICE_IDR,388000)
         self.assertEqual(b.BANK_DEFAULT,dict(bank_name='BCA',bank_number='7015-888-938',bank_holder='Aneka Cipta Informasi Solusind',notify_email='info@acisindonesia.com'))
     def test_contact_fields(self):

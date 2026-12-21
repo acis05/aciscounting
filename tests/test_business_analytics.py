@@ -155,7 +155,7 @@ class CashTests(unittest.TestCase):
 
 class AccessTests(unittest.TestCase):
     def test_new_modules_default_grants_and_explicit_override(self):
-        self.assertEqual(APP_VERSION,'3.6.1')
+        self.assertEqual(APP_VERSION,'3.6.2')
         audit='reports/smart_audit';price='reports/price_intelligence';cash='reports/cash_explanation'
         self.assertTrue(is_allowed('owner',{},audit))
         self.assertTrue(is_allowed('accounting',{},cash))

@@ -1,6 +1,10 @@
+# aciscounting.id v3.6.2 — Fix Origin null Admin Railway
+
+**Versi terbaru:** lihat [README_UPDATE_v3.6.2.md](README_UPDATE_v3.6.2.md). Perbaikan kebijakan referrer pada form admin dan validasi token keamanan untuk login serta seluruh tindakan admin. Semua data, harga, kapasitas dan fitur sebelumnya dipertahankan.
+
 # aciscounting.id v3.6.1 — Fix Origin Admin Railway
 
-**Versi terbaru:** lihat [README_UPDATE_v3.6.1.md](README_UPDATE_v3.6.1.md). Perbaikan validasi Origin admin di Railway menggunakan domain HTTPS publik yang dikonfigurasi; session admin terpisah dan rotasi kredensial mengakhiri sesi lama. Semua kapasitas, harga, fitur, dan data sebelumnya tetap.
+**Riwayat v3.6.1:** lihat [README_UPDATE_v3.6.1.md](README_UPDATE_v3.6.1.md). Perbaikan validasi Origin admin di Railway menggunakan domain HTTPS publik yang dikonfigurasi; session admin terpisah dan rotasi kredensial mengakhiri sesi lama. Semua kapasitas, harga, fitur, dan data sebelumnya tetap.
 
 # aciscounting.id v3.2.0 — PRO Bulanan, Tahunan & Notifikasi Email
 

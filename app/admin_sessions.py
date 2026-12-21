@@ -75,7 +75,7 @@ class ScopedSessionMiddleware:
                     if unchanged and low == b'set-cookie' and value.startswith(ADMIN_COOKIE.encode('ascii') + b'='):
                         continue
                     headers.append((key, value))
-                headers.extend([(b'cache-control', b'private, no-store'), (b'referrer-policy', b'no-referrer')])
+                headers.extend([(b'cache-control', b'private, no-store'), (b'referrer-policy', b'strict-origin')])
                 message = dict(message, headers=headers)
             await send(message)
 
