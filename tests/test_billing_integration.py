@@ -26,7 +26,7 @@ class BillingIntegrationTests(unittest.TestCase):
         ctx=patch.dict(os.environ,{'ADMIN_EMAIL':'admin@example.com','ADMIN_PASSWORD':'AdminPassword!2026','BILLING_SMTP_HOST':'','BILLING_FROM_EMAIL':'','BILLING_RESEND_API_KEY':''})
         ctx.start();self.addCleanup(ctx.stop)
         client=TestClient(app);client.__enter__();self.addCleanup(client.__exit__,None,None,None)
-        r=client.post('/platform-admin/login',data={'email':'admin@example.com','password':'AdminPassword!2026'},follow_redirects=False)
+        r=client.post('/platform-admin/login',headers={'Origin':'https://app.aciscounting.id','X-Forwarded-Proto':'http','X-Forwarded-Host':'internal.railway'},data={'email':'admin@example.com','password':'AdminPassword!2026'},follow_redirects=False)
         self.assertEqual(r.status_code,303,r.text);return client
     def review_fields(self,admin,bid):
         token=self.csrf(admin,'/platform-admin/billing/'+str(bid))

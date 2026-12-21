@@ -6,7 +6,8 @@ from fastapi import FastAPI, Request, Depends, Form, HTTPException, UploadFile, 
 from fastapi.responses import RedirectResponse, StreamingResponse, Response, HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
-from app.admin_sessions import ScopedSessionMiddleware, admin_path, ADMIN_LOGIN, activation_state
+from app.admin_sessions import ScopedSessionMiddleware, admin_path, ADMIN_LOGIN, activation_state, admin_credential_tag
+from app.admin_origin import origin_verdict
 from sqlalchemy import create_engine, Column, Integer, String, ForeignKey, DateTime, Numeric, Text, Boolean, LargeBinary, UniqueConstraint, func, or_
 from sqlalchemy.orm import declarative_base, sessionmaker, deferred
 from sqlalchemy.exc import IntegrityError
@@ -105,7 +106,8 @@ with engine.begin() as connection:
  if 'print_templates' in inspect(connection).get_table_names() and 'settings' not in {c['name'] for c in inspect(connection).get_columns('print_templates')}:
   connection.execute(sqltext("ALTER TABLE print_templates ADD COLUMN settings TEXT DEFAULT '{}'"))
 app=FastAPI(title='aciscounting.id',version=APP_VERSION)
-app.add_middleware(ScopedSessionMiddleware,secret_key=os.getenv('SECRET_KEY','DEV_ONLY_CHANGE_THIS_SECRET'),https_only=os.getenv('COOKIE_SECURE','false').lower()=='true')
+SESSION_SECRET=os.getenv('SECRET_KEY','DEV_ONLY_CHANGE_THIS_SECRET')
+app.add_middleware(ScopedSessionMiddleware,secret_key=SESSION_SECRET,https_only=os.getenv('COOKIE_SECURE','false').lower()=='true')
 ROOT=os.path.dirname(__file__);tplfilter=lambda v: json.loads(v or '{}');app.mount('/static',StaticFiles(directory=ROOT+'/static'),name='static');tpl=Jinja2Templates(directory=ROOT+'/templates');tpl.env.filters['from_json']=tplfilter;tpl.env.filters['qtyfmt']=format_quantity;tpl.env.filters['decimal_amount']=dec
 @app.exception_handler(HTTPException)
 async def friendly_error(req:Request,exc:HTTPException):
@@ -122,6 +124,7 @@ async def friendly_error(req:Request,exc:HTTPException):
   heading='Login administrator diperlukan' if session_missing else 'Permintaan admin belum dapat diproses'
   suggestion='Silakan login admin kembali, buka data perusahaan, lalu periksa status sebelum mengulangi aktivasi.' if session_missing else 'Periksa pesan di bawah. Jika akan mengulangi aktivasi, pastikan masa berlaku PRO belum berubah.'
   if is_login:suggestion='Gunakan akun ADMIN_EMAIL dan password admin yang dikonfigurasi di Railway, bukan akun pengguna akuntansi.'
+  if str(exc.detail).startswith('Origin permintaan tidak valid'):suggestion='Permintaan berasal dari alamat web yang tidak diizinkan. Buka alamat panel resmi langsung di browser; mengganti password tidak mengatasi error Origin.'
   return tpl.TemplateResponse('admin_error.html',{'request':req,'heading':heading,'message':str(exc.detail),'suggestion':suggestion,'target':target,'button':'Login Admin' if target==ADMIN_LOGIN else 'Kembali ke Panel Admin'},status_code=exc.status_code)
  message=escape(str(exc.detail))
  is_quota=exc.status_code==403 and str(exc.detail).startswith(('Batas FREE','Kuota FREE','Batas PRO'))
@@ -212,21 +215,29 @@ def enforce_document_limit(s,cid,kind,date_value,exclude_id=None):
  error=document_quota_error(plan,kind,counts)
  if error:raise HTTPException(403,error)
 
+def configured_admin():
+ return (os.getenv('ADMIN_EMAIL','').strip().lower(),os.getenv('ADMIN_PASSWORD',''),os.getenv('ADMIN_PASSWORD_HASH',''))
+
+def admin_session_valid(req):
+ email,password,password_hash=configured_admin()
+ expected=admin_credential_tag(SESSION_SECRET,email,password,password_hash)
+ current=req.session.get('admin_credential_tag','')
+ return bool(req.session.get('platform_admin') and expected and isinstance(current,str) and hmac.compare_digest(current.encode('utf-8'),expected.encode('ascii')))
+
 def admin_required(req):
- if not req.session.get('platform_admin'):raise HTTPException(403,'Login administrator diperlukan')
- if not os.getenv('ADMIN_EMAIL') or not (os.getenv('ADMIN_PASSWORD') or os.getenv('ADMIN_PASSWORD_HASH')):
-  raise HTTPException(503,'Administrator belum dikonfigurasi')
-def admin_post_origin(req):
- origin=req.headers.get('origin')
- if not origin:return
- # Railway terminates TLS at its proxy: request.base_url can be internal HTTP.
- # Validate against the browser-facing forwarded host and scheme, not the internal URL.
- from urllib.parse import urlsplit
- parsed=urlsplit(origin)
- public_host=(req.headers.get('x-forwarded-host') or req.headers.get('host') or '').split(',')[0].strip().lower()
- public_scheme=(req.headers.get('x-forwarded-proto') or req.url.scheme).split(',')[0].strip().lower()
- if parsed.scheme not in ('https','http') or parsed.netloc.lower()!=public_host or parsed.scheme!=public_scheme:
-  raise HTTPException(403,'Origin permintaan tidak valid')
+ if not admin_session_valid(req):
+  if req.session.get('platform_admin'):req.session.clear()
+  raise HTTPException(403,'Login administrator diperlukan')
+
+def admin_post_origin(req,csrf=''):
+ # A known public HTTPS origin must not depend on Railway's internal scheme
+ # or proxy headers. For browsers omitting Origin/Referer, require the signed
+ # session's form token. Explicitly invalid origins are never bypassed.
+ base=f'{req.url.scheme}://{req.url.netloc}'
+ verdict=origin_verdict(req.headers,os.environ,base)
+ if verdict=='untrusted':
+  raise HTTPException(403,'Origin permintaan tidak valid. Buka panel dari https://app.aciscounting.id/platform-admin/login, atau konfigurasikan domain HTTPS resmi pada ADMIN_ALLOWED_ORIGINS.')
+ if verdict=='missing':billing_csrf(req,csrf)
 
 def owned(s,cls,id,cid):
  x=s.get(cls,id)
@@ -2047,19 +2058,18 @@ def change_password(req:Request,password:str=Form(...),s=Depends(db)):
  u.password=ph.hash(password);u.must_change_password=False;s.commit();return go('/')
 
 def render_admin_login(req,error='',status_code=200,expired=False,email=''):
- return tpl.TemplateResponse('admin_login.html',{'request':req,'error':error,'expired':expired,'email':email},status_code=status_code)
+ return tpl.TemplateResponse('admin_login.html',{'request':req,'error':error,'expired':expired,'email':email,'csrf':billing_token(req)},status_code=status_code)
 
 @app.get('/platform-admin/login')
 def platform_admin_login_page(req:Request,expired:bool=False):
- if req.session.get('platform_admin') and not expired:return go('/platform-admin')
+ if admin_session_valid(req) and not expired:return go('/platform-admin')
+ if req.session.get('platform_admin') and not admin_session_valid(req):req.session.clear()
  return render_admin_login(req,expired=expired)
 
 @app.post('/platform-admin/login')
-def platform_admin_login(req:Request,email:str=Form(...),password:str=Form(...)):
- admin_post_origin(req)
- admin_email=os.getenv('ADMIN_EMAIL','').strip().lower()
- admin_password=os.getenv('ADMIN_PASSWORD','')
- admin_hash=os.getenv('ADMIN_PASSWORD_HASH','')
+def platform_admin_login(req:Request,email:str=Form(...),password:str=Form(...),csrf:str=Form('')):
+ admin_post_origin(req,csrf)
+ admin_email,admin_password,admin_hash=configured_admin()
  if not admin_email or not (admin_password or admin_hash):
   return render_admin_login(req,'Admin belum dikonfigurasi. Periksa ADMIN_EMAIL dan ADMIN_PASSWORD atau ADMIN_PASSWORD_HASH pada Railway Variables.',503,email=email)
  if admin_password:
@@ -2070,11 +2080,11 @@ def platform_admin_login(req:Request,email:str=Form(...),password:str=Form(...))
  if not (hmac.compare_digest(email.lower().strip().encode('utf-8'),admin_email.encode('utf-8')) and password_ok):
   return render_admin_login(req,'Email atau password administrator tidak sesuai. Gunakan kredensial admin di Railway.',401,email=email)
  # Only the dedicated administrator cookie is changed by these operations.
- req.session.clear();req.session['platform_admin']=True;billing_token(req)
+ req.session.clear();req.session['platform_admin']=True;req.session['admin_credential_tag']=admin_credential_tag(SESSION_SECRET,admin_email,admin_password,admin_hash);billing_token(req)
  return go('/platform-admin')
 @app.post('/platform-admin/logout')
-def platform_admin_logout(req:Request):
- admin_required(req);req.session.clear();return go('/platform-admin/login')
+def platform_admin_logout(req:Request,csrf:str=Form('')):
+ admin_required(req);admin_post_origin(req,csrf);billing_csrf(req,csrf);req.session.clear();return go('/platform-admin/login')
 
 def usage_time(v):
  return (v+timedelta(hours=7)).strftime('%d/%m/%Y %H:%M WIB') if v else 'Belum tercatat'
@@ -2109,14 +2119,15 @@ def admin_activity(req:Request,uid:int,s=Depends(db)):
 
 def admin_html(req,s,notice=''):
  admin_required(req)
+ csrf_input='<input type="hidden" name="csrf" value="'+escape(billing_token(req),quote=True)+'">'
  companies=s.query(Company).order_by(Company.id.desc()).all()
  users=s.query(User).order_by(User.id.desc()).all();users_by_company={}
  for u in users:users_by_company.setdefault(u.company_id,[]).append(u)
- out=['<!doctype html><html lang="id"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Panel Admin aciscounting.id</title><style>body{font:14px system-ui;background:#f3f7f4;color:#183a2c;margin:0;padding:24px}main{max-width:1150px;margin:auto}header{display:flex;justify-content:space-between}section{background:white;padding:20px;margin:16px 0;border-radius:14px;box-shadow:0 2px 10px #1231}table{width:100%;border-collapse:collapse}th,td{text-align:left;border-bottom:1px solid #ddd;padding:9px}button,input{padding:8px;border-radius:6px}button{background:#087f51;color:white;border:0;cursor:pointer}form{display:inline-block;margin:3px}.muted{color:#65786d}.danger{background:#a33}.scroll{overflow:auto}</style><main><header><h1>Panel Admin aciscounting.id</h1><form action="/platform-admin/logout" method="post"><button>Keluar</button></form></header><p class="muted">Aktivasi PRO manual · '+PRO_MONTHLY_PRICE_LABEL+'/bulan · '+PRO_PRICE_LABEL+'/tahun · Akun baru otomatis FREE</p>']
+ out=['<!doctype html><html lang="id"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Panel Admin aciscounting.id</title><style>body{font:14px system-ui;background:#f3f7f4;color:#183a2c;margin:0;padding:24px}main{max-width:1150px;margin:auto}header{display:flex;justify-content:space-between}section{background:white;padding:20px;margin:16px 0;border-radius:14px;box-shadow:0 2px 10px #1231}table{width:100%;border-collapse:collapse}th,td{text-align:left;border-bottom:1px solid #ddd;padding:9px}button,input{padding:8px;border-radius:6px}button{background:#087f51;color:white;border:0;cursor:pointer}form{display:inline-block;margin:3px}.muted{color:#65786d}.danger{background:#a33}.scroll{overflow:auto}</style><main><header><h1>Panel Admin aciscounting.id</h1><form action="/platform-admin/logout" method="post">'+csrf_input+'<button>Keluar</button></form></header><p class="muted">Aktivasi PRO manual · '+PRO_MONTHLY_PRICE_LABEL+'/bulan · '+PRO_PRICE_LABEL+'/tahun · Akun baru otomatis FREE</p>']
  notice=notice or req.session.pop('admin_notice','')
  if notice:out.append('<section role="status" style="border-left:4px solid #087f51">'+escape(notice)+'</section>')
  counts=billing_counts(s)
- out.append(f'<section><h2>Billing &amp; Subscription</h2><p><strong id="billing-review-count">{counts["pending"]}</strong> bukti pembayaran menunggu verifikasi · <strong id="billing-overdue-count">{counts["overdue"]}</strong> melampaui target 24 jam</p><a href="/platform-admin/billing" style="display:inline-block;background:#087f51;color:white;padding:10px 14px;border-radius:8px;text-decoration:none">Buka Monitoring Pembayaran</a></section><script src="/static/billing-admin.js?v=36"></script>')
+ out.append(f'<section><h2>Billing &amp; Subscription</h2><p><strong id="billing-review-count">{counts["pending"]}</strong> bukti pembayaran menunggu verifikasi · <strong id="billing-overdue-count">{counts["overdue"]}</strong> melampaui target 24 jam</p><a href="/platform-admin/billing" style="display:inline-block;background:#087f51;color:white;padding:10px 14px;border-radius:8px;text-decoration:none">Buka Monitoring Pembayaran</a></section><script src="/static/billing-admin.js?v=361"></script>')
  events,audits=monitoring(s)
  active=sum(bool(last_seen(events,audits,u.id) and last_seen(events,audits,u.id)>=datetime.utcnow()-timedelta(days=7)) for u in users)
  pro=sum(is_pro(s,c.id) for c in companies)
@@ -2133,13 +2144,13 @@ def admin_html(req,s,notice=''):
    if phone:out.append('<div style="margin:5px 0">WhatsApp: <a href="'+escape(wa_link(phone),quote=True)+'" target="_blank" rel="noopener noreferrer">'+escape(phone)+'</a></div>')
    else:out.append('<div class="muted">WhatsApp: Belum diisi</div>')
    out.append('<p>Login: '+usage_time(events.get(u.id,{}).get('login',(None,None))[1])+'<br>Aktivitas: '+usage_time(last_seen(events,audits,u.id))+'<br><a href="/platform-admin/user/'+str(u.id)+'/activity">Detail Aktivitas</a></p>')
-   out.append('<form method="post" action="/platform-admin/user/'+str(u.id)+'/reset"><button>Reset Password</button></form>')
-   out.append('<form method="post" action="/platform-admin/user/'+str(u.id)+'/suspend"><button class="danger">'+('Aktifkan' if u.suspended else 'Suspend')+'</button></form></div>')
+   out.append('<form method="post" action="/platform-admin/user/'+str(u.id)+'/reset">'+csrf_input+'<button>Reset Password</button></form>')
+   out.append('<form method="post" action="/platform-admin/user/'+str(u.id)+'/suspend">'+csrf_input+'<button class="danger">'+('Aktifkan' if u.suspended else 'Suspend')+'</button></form></div>')
   out.append('</td><td>'+plan+'</td><td>'+escape(c.pro_until or '-')+'</td><td>')
   active_bill=open_invoice(s,c.id)
   if active_bill:out.append('<a href="/platform-admin/billing/'+str(active_bill.id)+'">Verifikasi invoice '+escape(active_bill.number)+'</a>')
   else:out.append('<form method="post" action="/platform-admin/company/'+str(c.id)+'/pro" onsubmit="return confirm(&quot;Aktivasi khusus tanpa invoice pembayaran? Pilihan paket akan menambah masa berlaku.&quot;)"><input type="hidden" name="csrf" value="'+escape(billing_token(req))+'"><input type="hidden" name="expected_state" value="'+activation_state(c)+'"><button type="submit" name="billing_cycle" value="monthly">Aktifkan 1 bulan</button> <button type="submit" name="billing_cycle" value="annual">Aktifkan 1 tahun</button><small style="display:block">Manual, tanpa invoice</small></form>')
-  out.append('<form method="post" action="/platform-admin/company/'+str(c.id)+'/free"><button class="danger">Ubah ke FREE</button></form></td></tr>')
+  out.append('<form method="post" action="/platform-admin/company/'+str(c.id)+'/free">'+csrf_input+'<button class="danger">Ubah ke FREE</button></form></td></tr>')
  out.append('</table></section></main></html>')
  return HTMLResponse(''.join(out),headers={'Cache-Control':'private, no-store','Referrer-Policy':'no-referrer'})
 def billing_counts(s):
@@ -2177,7 +2188,7 @@ def admin_billing_count(req:Request,s=Depends(db)):
 
 @app.post('/platform-admin/billing/settings')
 def admin_billing_settings(req:Request,csrf:str=Form(...),bank_name:str=Form(...),bank_number:str=Form(...),bank_holder:str=Form(...),notify_email:str=Form(...),s=Depends(db)):
- admin_required(req);admin_post_origin(req);billing_csrf(req,csrf)
+ admin_required(req);admin_post_origin(req,csrf);billing_csrf(req,csrf)
  try:
   values=dict(bank_name=bill.required_text(bank_name,'Nama bank',60),bank_number=bill.bank_number(bank_number),bank_holder=bill.required_text(bank_holder,'Nama pemilik rekening',180),notify_email=bill.email_address(notify_email))
  except ValueError as e:raise HTTPException(400,str(e))
@@ -2195,7 +2206,7 @@ def admin_order(s,bid):
 
 @app.post('/platform-admin/billing/test-email')
 def admin_billing_test_email(req:Request,csrf:str=Form(...),s=Depends(db)):
- admin_required(req);admin_post_origin(req);billing_csrf(req,csrf)
+ admin_required(req);admin_post_origin(req,csrf);billing_csrf(req,csrf)
  if not bill.email_enabled():
   billing_message(req,'Email belum dikonfigurasi. Tambahkan BILLING_RESEND_API_KEY dan BILLING_FROM_EMAIL di Railway.');return go('/platform-admin/billing')
  now=int(datetime.now().timestamp())
@@ -2233,7 +2244,7 @@ def admin_download_proof(req:Request,bid:int,pid:int,s=Depends(db)):
 @app.post('/platform-admin/billing/{bid}/review')
 def admin_billing_review(req:Request,bid:int,csrf:str=Form(...),decision:str=Form(...),proof_id:int=Form(...),
                          bank_reference:str=Form(''),confirmed:str=Form(''),review_note:str=Form(''),s=Depends(db)):
- admin_required(req);admin_post_origin(req);billing_csrf(req,csrf)
+ admin_required(req);admin_post_origin(req,csrf);billing_csrf(req,csrf)
  first=admin_order(s,bid);company=lock_company_ledger(s,first.company_id);order=invoice_owned(s,bid,first.company_id,True)
  if order.status=='approved' and decision=='approve':
   billing_message(req,'Invoice sudah disetujui sebelumnya. Masa PRO tidak ditambahkan lagi.');return go(billing_admin_link(order))
@@ -2270,7 +2281,7 @@ def admin_billing_review(req:Request,bid:int,csrf:str=Form(...),decision:str=For
 
 @app.post('/platform-admin/billing/{bid}/email/{eid}/retry')
 def admin_billing_email_retry(req:Request,bid:int,eid:int,csrf:str=Form(...),s=Depends(db)):
- admin_required(req);admin_post_origin(req);billing_csrf(req,csrf);order=admin_order(s,bid)
+ admin_required(req);admin_post_origin(req,csrf);billing_csrf(req,csrf);order=admin_order(s,bid)
  e=s.query(BillingEmail).filter_by(invoice_id=bid,id=eid).first()
  if not e:raise HTTPException(404,'Notifikasi tidak ditemukan')
  # Do not resend outdated invoice/proof or review status; initial send is optional.
@@ -2310,7 +2321,7 @@ def admin_contacts(req:Request,q:str='',status:str='all',s=Depends(db)):
 
 @app.post('/platform-admin/user/{uid}/whatsapp')
 def admin_update_whatsapp(req:Request,uid:int,csrf:str=Form(...),whatsapp:str=Form(''),s=Depends(db)):
- admin_required(req);admin_post_origin(req);billing_csrf(req,csrf)
+ admin_required(req);admin_post_origin(req,csrf);billing_csrf(req,csrf)
  u=s.get(User,uid)
  if not u:raise HTTPException(404,'Pengguna tidak ditemukan')
  try:phone=bill.whatsapp(whatsapp)
@@ -2325,7 +2336,7 @@ def admin_update_whatsapp(req:Request,uid:int,csrf:str=Form(...),whatsapp:str=Fo
 def platform_admin(req:Request,s=Depends(db)):return admin_html(req,s)
 @app.post('/platform-admin/company/{cid}/pro')
 def admin_activate_pro(req:Request,cid:int,billing_cycle:str=Form('annual'),csrf:str=Form(...),expected_state:str=Form(''),s=Depends(db)):
- admin_required(req);admin_post_origin(req);billing_csrf(req,csrf)
+ admin_required(req);admin_post_origin(req,csrf);billing_csrf(req,csrf)
  try:bill.plan_info(billing_cycle)
  except ValueError as e:raise HTTPException(400,str(e))
  c=lock_company_ledger(s,cid)
@@ -2343,19 +2354,19 @@ def admin_activate_pro(req:Request,cid:int,billing_cycle:str=Form('annual'),csrf
  req.session['admin_notice']=f'Berhasil mengaktifkan PRO {bill.plan_info(billing_cycle)["period"]} untuk {c.name}. Berlaku sampai {expires.strftime("%d/%m/%Y")} WIB.'
  return go('/platform-admin')
 @app.post('/platform-admin/company/{cid}/free')
-def admin_downgrade(req:Request,cid:int,s=Depends(db)):
- admin_required(req);admin_post_origin(req)
+def admin_downgrade(req:Request,cid:int,csrf:str=Form(''),s=Depends(db)):
+ admin_required(req);admin_post_origin(req,csrf);billing_csrf(req,csrf)
  c=lock_company_ledger(s,cid)
  c.plan='free';c.pro_until='';s.commit();return go('/platform-admin')
 @app.post('/platform-admin/user/{uid}/suspend')
-def admin_suspend(req:Request,uid:int,s=Depends(db)):
- admin_required(req);admin_post_origin(req)
+def admin_suspend(req:Request,uid:int,csrf:str=Form(''),s=Depends(db)):
+ admin_required(req);admin_post_origin(req,csrf);billing_csrf(req,csrf)
  u=s.get(User,uid)
  if not u:raise HTTPException(404)
  u.suspended=not bool(u.suspended);s.commit();return go('/platform-admin')
 @app.post('/platform-admin/user/{uid}/reset')
-def admin_reset(req:Request,uid:int,s=Depends(db)):
- admin_required(req);admin_post_origin(req)
+def admin_reset(req:Request,uid:int,csrf:str=Form(''),s=Depends(db)):
+ admin_required(req);admin_post_origin(req,csrf);billing_csrf(req,csrf)
  u=s.get(User,uid)
  if not u:raise HTTPException(404)
  temporary=secrets.token_urlsafe(16);u.password=ph.hash(temporary);u.must_change_password=True;s.commit()

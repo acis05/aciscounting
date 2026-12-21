@@ -15,7 +15,7 @@ class AdminActivationIntegrationTests(unittest.TestCase):
         ctx.start();self.addCleanup(ctx.stop)
 
     def login_admin(self,client):
-        response=client.post('/platform-admin/login',data={'email':'admin@example.com','password':'TestAdminSecret!2026'},follow_redirects=False)
+        response=client.post('/platform-admin/login',headers={'Origin':'https://app.aciscounting.id','X-Forwarded-Proto':'http','X-Forwarded-Host':'internal.railway'},data={'email':'admin@example.com','password':'TestAdminSecret!2026'},follow_redirects=False)
         self.assertEqual(response.status_code,303,response.text)
         self.assertEqual(response.headers['location'],'/platform-admin')
         self.assertIn(ADMIN_COOKIE+'=',response.headers['set-cookie'])
@@ -38,12 +38,12 @@ class AdminActivationIntegrationTests(unittest.TestCase):
                 c=s.get(Company,self.cid);snapshot=activation_state(c)
                 expected=subscription_period(c.plan,c.pro_until,business_today(),cycle)[1].isoformat()
             payload={'csrf':token,'expected_state':snapshot,'billing_cycle':cycle}
-            r=self.client.post(f'/platform-admin/company/{self.cid}/pro',data=payload,follow_redirects=True)
+            r=self.client.post(f'/platform-admin/company/{self.cid}/pro',data=payload,headers={'Origin':'https://app.aciscounting.id','X-Forwarded-Proto':'http','X-Forwarded-Host':'internal.railway'},follow_redirects=True)
             self.assertEqual(r.status_code,200,r.text)
             self.assertIn('Berhasil mengaktifkan PRO',r.text)
             with Session() as s:self.assertEqual(s.get(Company,self.cid).pro_until,expected)
             # Reusing the same browser form must not extend the duration again.
-            r=self.client.post(f'/platform-admin/company/{self.cid}/pro',data=payload,follow_redirects=True)
+            r=self.client.post(f'/platform-admin/company/{self.cid}/pro',data=payload,headers={'Origin':'https://app.aciscounting.id','X-Forwarded-Proto':'http','X-Forwarded-Host':'internal.railway'},follow_redirects=True)
             self.assertIn('Paket perusahaan sudah berubah',r.text)
             with Session() as s:self.assertEqual(s.get(Company,self.cid).pro_until,expected)
             self.assertIn('PRO Aktif',self.client.get('/settings/plan').text)
@@ -54,10 +54,29 @@ class AdminActivationIntegrationTests(unittest.TestCase):
         email=str(uuid.uuid4())+'@example.com'
         self.client.post('/register',data={'name':'New','email':email,'password':'TestPassword2026','company':'New','whatsapp':'081234567890'},follow_redirects=False)
         self.assertEqual(self.client.get('/platform-admin').status_code,200)
-        self.client.post('/platform-admin/logout',follow_redirects=False)
+        self.client.post('/platform-admin/logout',data={'csrf':token},follow_redirects=False)
         self.assertEqual(self.client.get('/settings/plan').status_code,200)
         expired=self.client.get('/platform-admin',follow_redirects=False)
         self.assertEqual(expired.status_code,303);self.assertIn('/platform-admin/login',expired.headers['location'])
+
+    def test_origin_rejected_before_login_and_token_fallback(self):
+        self.configure_admin()
+        credentials={'email':'admin@example.com','password':'TestAdminSecret!2026'}
+        path='/platform-admin/login'
+        for origin in ('https://evil.example','https://app.aciscounting.id.evil.example','null'):
+            r=self.client.post(path,headers={'Origin':origin,'X-Forwarded-Host':'app.aciscounting.id','X-Forwarded-Proto':'https'},data=credentials,follow_redirects=False)
+            self.assertEqual(r.status_code,403,r.text)
+            self.assertIn('Origin permintaan tidak valid',r.text)
+        self.assertEqual(self.client.post(path,data=credentials,follow_redirects=False).status_code,403)
+        login=self.client.get(path)
+        token=re.search(r'name="csrf" value="([^"]+)"',login.text).group(1)
+        self.assertEqual(self.client.post(path,data={**credentials,'csrf':token},follow_redirects=False).status_code,303)
+        self.assertEqual(self.client.get('/platform-admin').status_code,200)
+        # Password changed in deployment config: the old admin cookie is no longer valid.
+        with patch.dict(os.environ,{'ADMIN_PASSWORD':'NewAdminSecret!2026'}):
+            denied=self.client.get('/platform-admin',follow_redirects=False)
+            self.assertEqual(denied.status_code,303)
+            self.assertIn('/platform-admin/login',denied.headers['location'])
 
     def test_missing_admin_and_invalid_csrf_never_activate(self):
         self.configure_admin()
@@ -71,7 +90,7 @@ class AdminActivationIntegrationTests(unittest.TestCase):
         r=self.client.post(path,data=payload,follow_redirects=False)
         self.assertEqual(r.status_code,403)
         with Session() as s:self.assertEqual(s.get(Company,self.cid).plan,'free')
-        bad=self.client.post('/platform-admin/login',data={'email':'admin@example.com','password':'wrong'},follow_redirects=False)
+        bad=self.client.post('/platform-admin/login',headers={'Origin':'https://app.aciscounting.id','X-Forwarded-Proto':'http','X-Forwarded-Host':'internal.railway'},data={'email':'admin@example.com','password':'wrong'},follow_redirects=False)
         self.assertEqual(bad.status_code,401)
         self.assertIn('Email atau password administrator',bad.text)
         regular=self.client.post('/login',data={'email':'admin@example.com','password':'wrong'},follow_redirects=False)

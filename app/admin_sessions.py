@@ -8,6 +8,7 @@ a platform admin. No passwords or credentials are stored in cookies.
 import copy
 import hashlib
 import hmac
+import json
 
 ADMIN_ROOT = '/platform-admin'
 ADMIN_LOGIN = ADMIN_ROOT + '/login'
@@ -19,6 +20,16 @@ def admin_path(path):
 
 def admin_secret(secret):
     return hmac.new(str(secret).encode('utf-8'), b'acis/platform-admin/session-v1', hashlib.sha256).hexdigest()
+
+def admin_credential_tag(secret, email, password, password_hash):
+    """A keyed identifier for the effective credentials, not a stored password.
+
+    Rotating the configured admin credentials invalidates old admin sessions.
+    Plain ADMIN_PASSWORD retains its previous precedence over the hash.
+    """
+    if not email or not (password or password_hash):return ''
+    material=json.dumps([email.strip().lower(), 'password' if password else 'hash', password or password_hash],ensure_ascii=False).encode('utf-8')
+    return hmac.new(admin_secret(secret).encode('ascii'), b'admin-credential-tag-v1:'+material, hashlib.sha256).hexdigest()
 
 def activation_state(company):
     """Compare the snapshot presented in the manual activation form under lock."""

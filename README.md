@@ -1,6 +1,6 @@
-# aciscounting.id v3.6.0 — Perbaikan Login & Aktivasi Admin
+# aciscounting.id v3.6.1 — Fix Origin Admin Railway
 
-**Versi terbaru:** lihat [README_UPDATE_v3.6.md](README_UPDATE_v3.6.md). Login admin terpisah dari pengguna, feedback aktivasi PRO bulanan/tahunan dan proteksi form lama. Kuota FREE v3.5 dan tampilan Emerald Navy tetap.
+**Versi terbaru:** lihat [README_UPDATE_v3.6.1.md](README_UPDATE_v3.6.1.md). Perbaikan validasi Origin admin di Railway menggunakan domain HTTPS publik yang dikonfigurasi; session admin terpisah dan rotasi kredensial mengakhiri sesi lama. Semua kapasitas, harga, fitur, dan data sebelumnya tetap.
 
 # aciscounting.id v3.2.0 — PRO Bulanan, Tahunan & Notifikasi Email
 

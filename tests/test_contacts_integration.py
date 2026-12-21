@@ -13,7 +13,7 @@ class ContactsIntegrationTests(unittest.TestCase):
         env=patch.dict(os.environ,{'ADMIN_EMAIL':'admin@example.com','ADMIN_PASSWORD':'AdminPassword!2026'})
         env.start();self.addCleanup(env.stop)
         client=TestClient(app);client.__enter__();self.addCleanup(client.__exit__,None,None,None)
-        self.assertEqual(client.post('/platform-admin/login',data={'email':'admin@example.com','password':'AdminPassword!2026'},follow_redirects=False).status_code,303)
+        self.assertEqual(client.post('/platform-admin/login',headers={'Origin':'https://app.aciscounting.id','X-Forwarded-Proto':'http','X-Forwarded-Host':'internal.railway'},data={'email':'admin@example.com','password':'AdminPassword!2026'},follow_redirects=False).status_code,303)
         return client
     def test_required_whatsapp_and_admin_access(self):
         self.assertIn('name="whatsapp"',self.client.get('/register').text)

@@ -1,10 +1,11 @@
-<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>Login Admin Platform · Aciscounting</title><link rel="stylesheet" href="/static/billing-admin.css?v=36"><link rel="icon" href="/static/aciscounting-icon.png"></head>
+<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer"><title>Login Admin Platform · Aciscounting</title><link rel="stylesheet" href="/static/billing-admin.css?v=361"><link rel="icon" href="/static/aciscounting-icon.png"></head>
 <body class="admin-auth"><main class="admin-auth-main"><section class="panel admin-auth-card">
 <div class="admin-auth-brand"><img src="/static/aciscounting-icon.png" alt="" width="42" height="42"><div><strong>aciscounting.id</strong><small>Panel Administrator Platform</small></div></div>
 <h1>Login Admin Platform</h1><p class="muted">Masuk menggunakan akun administrator, bukan akun perusahaan atau pengguna biasa.</p>
 {% if expired %}<p class="notice" role="status">Sesi admin belum aktif atau sudah berakhir. Login kembali untuk membuka panel.</p>{% endif %}
 {% if error %}<p class="danger" role="alert">{{error}}</p>{% endif %}
 <form action="/platform-admin/login" method="post" class="admin-auth-form">
+<input type="hidden" name="csrf" value="{{csrf}}">
 <label>Email Admin<input name="email" type="email" value="{{email}}" autocomplete="username" required></label>
 <label>Password Admin<input name="password" type="password" autocomplete="current-password" required></label>
 <button type="submit">Masuk ke Panel Admin</button>

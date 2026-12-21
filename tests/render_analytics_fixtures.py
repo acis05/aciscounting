@@ -41,7 +41,7 @@ docs=[document(1,'purchase','PB-1',pid=21,items=[line(10,10,1000000)]),document(
       document(4,'journal','JU-1',pid=None)]
 js=[journal(1,5,10000000,doc=1),journal(2,3,cr=10000000,doc=1),journal(3,5,10000000,doc=2),journal(4,3,cr=10000000,doc=2),journal(5,2,500000,doc=3),journal(6,4,cr=500000,doc=3),journal(7,6,1000000,doc=3),journal(8,5,cr=1000000,doc=3),journal(9,1,200000,doc=4),journal(10,2,cr=200000,doc=4)]
 stocks=[stock(1,10,30,10,doc=1),stock(2,10,30,10,doc=2),stock(3,10,30,-1,doc=3)]
-common=dict(user=NS(name='Uji'),company=NS(name='Uji',theme='ocean'),can=lambda *a:True,doc_module=lambda k:'documents/'+k,plan_label='FREE',today=END,cash=cash,amoney=cash,current_role='owner',app_version='3.6.0',report_start=START,report_end=END)
+common=dict(user=NS(name='Uji'),company=NS(name='Uji',theme='ocean'),can=lambda *a:True,doc_module=lambda k:'documents/'+k,plan_label='FREE',today=END,cash=cash,amoney=cash,current_role='owner',app_version='3.6.1',report_start=START,report_end=END)
 contexts=[
 ('smart_audit','Smart Audit',dict(audit_result=smart_audit(accounts,items,warehouses,parties,docs,js,stocks,{2:21,4:21,5:20,10:20},START,END)),['PB-1','PB-2','PJ-1','Faktur mirip','-500.000,00','Neraca']),
 ('price_intelligence','Acis Price Intelligence',dict(price_result=price_intelligence(docs,items,[parties[1]],10,START,END),price_item_id=10,price_supplier_id=0,price_item=items[0],price_items=items,price_suppliers=[parties[1]]),['Histori faktur pembelian','Pemasok Beta','PB-1','1.000.000,00','Harga bersih terakhir']),
@@ -50,7 +50,7 @@ contexts=[
 for name,title,ctx,expected in contexts:
     html=env.get_template('app.html').render(**common,**ctx,request=NS(url=NS(path='/reports/'+name),query_params={}),analytics_name=name,title=title)
     for field in expected:assert field in html,(name,field)
-    for field in ('Analisis Bisnis','workspace.js?v=36','price-intelligence.js?v=36','data-acis-price-intelligence="1"'):assert field in html,field
+    for field in ('Analisis Bisnis','workspace.js?v=361','price-intelligence.js?v=361','data-acis-price-intelligence="1"'):assert field in html,field
     if out:(out/(name+'.html')).write_text(html)
     print(name,'template passed')
 # Empty states must not break template rendering.
