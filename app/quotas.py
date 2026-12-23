@@ -5,7 +5,9 @@ movements. Opening balances initialize master data and are not operational
 transactions. Limits use the transaction date's calendar month.
 """
 FREE_LIMITS = {'item': 10, 'customer': 10, 'supplier': 10, 'warehouse': 1}
-PRO_LIMITS = {'item': 2000, 'warehouse': 3}
+PRO_LIMITS = {'item': 2000, 'warehouse': 10}
+FREE_USER_LIMIT = 1
+PRO_USER_LIMIT = 3
 MASTER_LABELS = {'item': 'Barang & Jasa', 'customer': 'Pelanggan', 'supplier': 'Pemasok', 'warehouse': 'Gudang'}
 INVOICE_KINDS = ('sale', 'purchase')
 CASH_KINDS = ('cash_in', 'cash_out', 'bank_in', 'bank_out')
@@ -13,7 +15,7 @@ FREE_INVOICE_LIMIT = 10
 FREE_CASH_LIMIT = 60
 FREE_JOURNAL_LIMIT = 30
 FREE_TOTAL_LIMIT = 100
-PRO_INVOICE_LIMIT = 1000
+PRO_INVOICE_LIMIT = 2000
 
 def master_limit(plan, kind):
     return (PRO_LIMITS if plan == 'PRO' else FREE_LIMITS).get(kind)
@@ -28,7 +30,7 @@ def document_quota_error(plan, kind, counts):
     invoices = sum(counts.get(k, 0) for k in INVOICE_KINDS)
     if plan == 'PRO':
         if kind in INVOICE_KINDS and invoices >= PRO_INVOICE_LIMIT:
-            return 'Batas PRO 1000 faktur/bulan'
+            return 'Batas PRO 2000 faktur/bulan gabungan'
         return None
     if kind == 'opening':
         return None
@@ -50,6 +52,7 @@ def quota_rows():
         ('Barang & Jasa', str(FREE_LIMITS['item']), f"{PRO_LIMITS['item']:,}".replace(',', '.')),
         ('Pelanggan', str(FREE_LIMITS['customer']), 'Tanpa batas kuota'),
         ('Pemasok', str(FREE_LIMITS['supplier']), 'Tanpa batas kuota'),
+        ('Pengguna (termasuk Owner)', str(FREE_USER_LIMIT), str(PRO_USER_LIMIT)),
         ('Gudang', str(FREE_LIMITS['warehouse']), str(PRO_LIMITS['warehouse'])),
         ('Faktur penjualan & pembelian (per bulan)', f'{FREE_INVOICE_LIMIT} penjualan + {FREE_INVOICE_LIMIT} pembelian', f'{PRO_INVOICE_LIMIT:,}'.replace(',', '.') + ' gabungan'),
         ('Kas & Bank (gabungan/bulan)', str(FREE_CASH_LIMIT), 'Tanpa batas kuota bulanan'),

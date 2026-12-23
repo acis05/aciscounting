@@ -3,7 +3,9 @@
   <h2>Kapasitas paket FREE &amp; PRO</h2>
   <div class="scroll"><table class="quota-table"><thead><tr><th scope="col">Kapasitas</th><th scope="col">FREE</th><th scope="col">PRO</th></tr></thead><tbody>
     {% for label,free,pro in quota_rows %}<tr><td>{{label}}</td><td><strong>{{free}}</strong></td><td>{{pro}}</td></tr>{% endfor %}
+    <tr><td>Smart Bank Reconciliation</td><td>—</td><td>Tersedia</td></tr><tr><td>Rincian Mutasi Stok</td><td>Tersedia</td><td>Tersedia</td></tr><tr><td>Rincian Valuasi Persediaan</td><td>—</td><td>Tersedia</td></tr>
   </tbody></table></div>
   <p class="muted quota-note">Kuota 10 faktur penjualan dan 10 faktur pembelian per bulan dihitung masing-masing. Batas total transaksi FREE sudah mencakup faktur, kas/bank, jurnal, penerimaan penjualan, pembayaran pembelian, dan transaksi operasional lain pada bulan tanggal transaksi. Saldo awal tidak dihitung. Data lama tetap dapat dilihat; perubahan yang tidak menambah kuota bulan berjalan tetap diperbolehkan.</p>
+  <p><strong>Eksklusif PRO:</strong> Smart Bank Reconciliation, Rincian Valuasi Persediaan dan ekspor laporan Excel/PDF.</p>
 </section>
 {% endif %}

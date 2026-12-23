@@ -100,3 +100,14 @@ html[data-theme=sand]:not([data-ui-mode=dark]){--bg:#faf6ee;--accent:#8a602d;--s
 @media(max-width:650px){.acis-header #toggle{display:none}.header-company{flex:1;max-width:none}.acis-header #mobile-back{width:35px;min-width:35px}}
 @media print{.mobile-nav,.global-search,.transaction-save-bar{display:none!important}}
 .quota-plan h2{margin-bottom:12px}.quota-table{min-width:440px}.quota-table th:nth-child(2),.quota-table td:nth-child(2){background:var(--bg)}.quota-table th:nth-child(3){color:var(--accent)}.quota-table td strong{font-variant-numeric:tabular-nums}.quota-note{font-size:12px;margin-bottom:0;line-height:1.55}
+
+/* v3.7: read-only inventory and bank reconciliation, responsive on WebView. */
+.recon-summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:10px}
+.recon-summary>div{border:1px solid var(--line,#dce7e1);border-radius:10px;padding:12px;min-width:0}
+.recon-summary strong,.recon-line strong,.recon-line small{display:block;overflow-wrap:anywhere}
+.recon-summary small,.recon-line small{opacity:.75}
+.recon-line{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,.8fr) minmax(0,1fr) minmax(0,1.2fr);align-items:center;gap:10px;padding:12px 0;border-bottom:1px solid var(--line,#dce7e1)}
+.recon-match{display:flex;gap:6px;flex-wrap:wrap}.recon-match select{min-width:0;width:100%}
+.recon-success{color:#159663;font-weight:600}.recon-warning{color:#b7791f;font-weight:600}
+.detail-table td.num{white-space:nowrap}
+@media(max-width:650px){.recon-summary{grid-template-columns:repeat(2,minmax(0,1fr))}.recon-summary strong{font-size:14px}.recon-line{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.recon-line>div:nth-child(n+3){grid-column:1/-1}.recon-match select{width:100%}}

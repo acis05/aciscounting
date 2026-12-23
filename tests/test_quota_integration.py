@@ -36,6 +36,30 @@ class QuotaIntegrationTests(unittest.TestCase):
             r=self.client.post(f'/masters/{kind}/{mid}/edit',data={'code':'Q9','name':'Edited'},follow_redirects=False)
             self.assertEqual(r.status_code,303,r.text)
 
+    def test_pro_warehouse_and_user_limits(self):
+        from uuid import uuid4
+        from app.main import User
+        # Fixture includes two warehouses. The 10th is accepted, the 11th is blocked.
+        for i in range(3,11):
+            r=self.client.post('/masters/warehouse',data={'code':f'GD-{i:02d}','name':f'Gudang {i}'},follow_redirects=False)
+            self.assertEqual(r.status_code,303,r.text)
+        r=self.client.post('/masters/warehouse',data={'code':'GD-11','name':'Gudang 11'},follow_redirects=False)
+        self.assertEqual(r.status_code,403,r.text);self.assertIn('Batas PRO 10 gudang',r.text)
+        with Session() as s:self.assertEqual(s.query(Master).filter_by(company_id=self.cid,kind='warehouse').count(),10)
+        # Three users includes the registering owner.
+        for i in range(2,5):
+            r=self.client.post('/access/add',data={'name':f'User {i}','email':f'{uuid4()}@example.com','password':'SecurePassword2026','role':'viewer'},follow_redirects=False)
+            self.assertEqual(r.status_code,303 if i<=3 else 403,r.text)
+            if i==4:self.assertIn('Batas PRO 3 pengguna',r.text)
+        with Session() as s:self.assertEqual(s.query(User).filter_by(company_id=self.cid).count(),3)
+
+    def test_free_warehouse_limit_unchanged(self):
+        with Session.begin() as s:s.delete(s.get(Master,self.wh2))
+        self.downgrade()
+        r=self.client.post('/masters/warehouse',data={'code':'GD-02','name':'Gudang 2'},follow_redirects=False)
+        self.assertEqual(r.status_code,403,r.text)
+        with Session() as s:self.assertEqual(s.query(Master).filter_by(company_id=self.cid,kind='warehouse').count(),1)
+
     def test_tenant_month_isolation_and_same_month_edit(self):
         # One real journal outside December. Move attempt into a full month must fail.
         fields={'account[]':['6000','1000'],'debit[]':['50','0'],'credit[]':['0','50'],'line_party_id[]':['0','0']}

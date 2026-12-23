@@ -9,6 +9,7 @@ from test_access_integration import AccessIntegrationTests
 class UISearchIntegrationTests(unittest.TestCase):
     setUp=fixture.TransactionsTests.setUp
     save=fixture.TransactionsTests.save
+    assert_recorded=fixture.TransactionsTests.assert_recorded
     add_sales=AccessIntegrationTests.add_sales
     save_rules=AccessIntegrationTests.save_rules
 

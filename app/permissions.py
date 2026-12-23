@@ -5,7 +5,7 @@ are consulted only if that module/action has no new explicit rule.
 """
 from datetime import date, datetime, timezone, timedelta
 
-APP_VERSION = '3.6.2'
+APP_VERSION = '3.7.1'
 PRO_PRICE_IDR = 388000
 PRO_MONTHLY_PRICE_IDR = 49000
 PRO_PRICE_LABEL = 'Rp'+f'{PRO_PRICE_IDR:,}'.replace(',','.')
@@ -41,8 +41,10 @@ add('Laporan', VIEW, [('reports/journals','Semua Jurnal'),('reports/profit','Lab
     ('reports/balance','Neraca'),('reports/cashflow','Arus Kas'),('reports/ledger','Buku Besar'),
     ('subledger','Buku Besar Pembantu'),('reports/trial','Neraca Saldo'),('reports/receivables','Buku Piutang'),
     ('reports/payables','Buku Hutang'),('reports/stock','Mutasi Stok Barang'),('reports/valuation','Valuasi Persediaan'),
-    ('reports/bank','Buku Kas Bank')])
+    ('reports/bank','Buku Kas Bank'),('reports/stock_detail','Rincian Mutasi Stok'),('reports/valuation_detail','Rincian Valuasi Persediaan')])
+add('Kas & Bank', CRUD, [('reports/bank_reconciliation','Smart Bank Reconciliation')])
 ANALYTICS_DEFAULT_ROLES = {
+    'reports/bank_reconciliation': {'admin','accounting'},
     'reports/smart_audit': {'admin','accounting'},
     'reports/price_intelligence': {'admin','accounting','purchasing'},
     'reports/cash_explanation': {'admin','accounting'},
@@ -76,6 +78,7 @@ def legacy_key(module, action):
     if module.startswith('masters/'):return 'masters',old_action
     if module.startswith('documents/'):return 'documents',old_action
     if module=='transactions':return 'documents','read'
+    if module=='reports/bank_reconciliation':return 'reports','read' if action=='view' else 'documents','write'
     if module.startswith('reports/') or module in ('subledger','dashboard'):return 'reports','read'
     if module=='print-design':return 'print','manage'
     if module=='audit-trail':return 'audit','manage'

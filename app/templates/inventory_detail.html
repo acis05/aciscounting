@@ -1,0 +1,15 @@
+{% set val=inventory_detail_name=='valuation_detail' %}
+<section class="card report-controls">
+<form method="get" action="/reports/{{inventory_detail_name}}" class="report-filter">
+<label>Dari tanggal<input type="date" name="start" value="{{report_start}}" required></label><label>Sampai tanggal<input type="date" name="end" value="{{report_end}}" required></label>
+<label>Barang<select name="item_id"><option value="0">Semua barang</option>{% for a in detail_items %}<option value="{{a.id}}" {% if detail_item_id==a.id %}selected{% endif %}>{{a.code}} · {{a.name}}</option>{% endfor %}</select></label>
+{% if not val %}<label>Gudang<select name="warehouse_id"><option value="0">Semua gudang</option>{% for a in detail_warehouses %}<option value="{{a.id}}" {% if detail_warehouse_id==a.id %}selected{% endif %}>{{a.code}} · {{a.name}}</option>{% endfor %}</select></label>{% endif %}
+<button type="submit">Tampilkan</button><button type="submit" name="format" value="xlsx" class="ghost" {% if plan_label!='PRO' %}disabled title="Khusus paket PRO"{% endif %}>↓ Excel{% if plan_label!='PRO' %} (PRO){% endif %}</button><button type="submit" name="format" value="pdf" class="ghost" {% if plan_label!='PRO' %}disabled title="Khusus paket PRO"{% endif %}>↓ PDF{% if plan_label!='PRO' %} (PRO){% endif %}</button>
+</form></section>
+<section class="card report-paper">
+<div class="report-heading"><strong>{{company.name}}</strong><h2>{{title}}</h2><p>{{report_period}}</p></div>
+{% for g in inventory_groups %}<details class="party-group" {% if inventory_groups|length==1 %}open{% endif %}><summary><span><strong>{{g.code}} · {{g.name}}</strong><small>{{g.warehouse if not val else 'Semua gudang'}}</small></span><strong class="party-balance">{% if val %}{{cash(g.rows[-1].value)}}{% else %}{{g.rows[-1].qty|qtyfmt}}{% endif %}</strong></summary>
+<div class="party-detail scroll"><table class="report-table detail-table"><thead><tr><th>Tanggal / Dokumen</th><th>Gudang</th><th class="num">Qty masuk</th><th class="num">Qty keluar</th><th class="num">Qty saldo</th>{% if val %}<th class="num">Nilai masuk</th><th class="num">Nilai keluar</th><th class="num">Nilai saldo</th>{% endif %}</tr></thead>
+<tbody>{% for r in g.rows %}<tr class="{{'report-grand' if loop.last else 'report-subtotal' if loop.first else ''}}"><td>{{r.doc}}{% if r.date %}<small class="muted" style="display:block">{{r.date}}</small>{% endif %}</td><td>{{r.warehouse or g.warehouse}}</td>{% for k in ['iq','oq','qty'] %}<td class="num">{{r[k]|qtyfmt if r[k] is not none else '—'}}</td>{% endfor %}{% if val %}{% for k in ['iv','ov','value'] %}<td class="num">{{cash(r[k]) if r[k] is not none else '—'}}</td>{% endfor %}{% endif %}</tr>{% endfor %}</tbody></table></div>
+</details>{% else %}<p class="muted">Belum ada mutasi atau saldo persediaan untuk filter ini.</p>{% endfor %}
+</section>

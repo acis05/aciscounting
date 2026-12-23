@@ -78,8 +78,8 @@ class BillingIntegrationTests(unittest.TestCase):
             order=s.get(BillingInvoice,bid)
             self.assertEqual((order.amount,order.billing_cycle),(49000,'monthly'))
         with patch.dict(os.environ,{'BILLING_RESEND_API_KEY':'re_test','BILLING_FROM_EMAIL':'billing@example.com'}),patch('app.billing.send_email',return_value='sent') as send:
-            self.assertEqual(self.upload(bid,fields['csrf']).status_code,303)
-            self.assertEqual(self.upload(bid,fields['csrf']).status_code,303)
+            self.assertEqual(self.upload(bid,fields['csrf'],b'%PDF-1.4\n% monthly fixture\n%%EOF').status_code,303)
+            self.assertEqual(self.upload(bid,fields['csrf'],b'%PDF-1.4\n% monthly fixture\n%%EOF').status_code,303)
             send.assert_called_once()
             self.assertEqual(send.call_args.args[0],'info@acisindonesia.com')
             self.assertIn('PRO Bulanan',send.call_args.args[2])

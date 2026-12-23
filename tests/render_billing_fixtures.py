@@ -18,7 +18,7 @@ cfg=dict(bank_name='BCA',bank_number='7015-888-938',bank_holder='Aneka Cipta Inf
 labels={'awaiting_payment':'Menunggu pembayaran','review':'Menunggu verifikasi','needs_revision':'Perlu perbaikan','approved':'Pembayaran disetujui','cancelled':'Dibatalkan'}
 o=NS(id=1,number='ACIS-202612-DEMO',company_id=2,company_name='PT Contoh',pic_name='PIC Uji',whatsapp='+6281234567890',email='test@example.com',status='awaiting_payment',created_at=datetime(2026,12,19),submitted_at=None,reviewed_at=None,review_note='',amount=388000,billing_cycle='annual',verified_reference=None,activation_start=None,activation_end=None,**cfg)
 proof=NS(id=2,sender_name='PIC Uji',payment_date='2026-12-19',created_at=datetime(2026,12,19),note='',extension='png',size=100)
-common=dict(quota_rows=quota_rows(),title='Upgrade ke PRO',request=NS(url=NS(path='/settings/upgrade'),query_params={}),user=NS(name='PIC Uji',email='test@example.com',whatsapp='+6281234567890'),company=NS(name='PT Contoh',theme='ocean'),can=lambda *a:True,doc_module=lambda k:'documents/'+k,plan_label='FREE',today='2026-12-19',cash=cash,current_role='owner',app_version='3.6.2',pro_price_label='Rp388.000',pro_monthly_price_label='Rp49.000',billing_plans=PLANS,billing_plan=invoice_plan,billing_is_owner=True,upgrade_info=True,billing_bank=cfg,billing_money=money,billing_time=ftime,billing_token='csrf-token',billing_status_labels=labels,billing_notice='',billing_email_enabled=False,billing_activation_text='Aktivasi dalam 1×24 jam setelah bukti bayar diterima.',billing_email_status='disabled')
+common=dict(quota_rows=quota_rows(),title='Upgrade ke PRO',request=NS(url=NS(path='/settings/upgrade'),query_params={}),user=NS(name='PIC Uji',email='test@example.com',whatsapp='+6281234567890'),company=NS(name='PT Contoh',theme='ocean'),can=lambda *a:True,doc_module=lambda k:'documents/'+k,plan_label='FREE',today='2026-12-19',cash=cash,current_role='owner',app_version='3.7.1',pro_price_label='Rp388.000',pro_monthly_price_label='Rp49.000',billing_plans=PLANS,billing_plan=invoice_plan,billing_is_owner=True,upgrade_info=True,billing_bank=cfg,billing_money=money,billing_time=ftime,billing_token='csrf-token',billing_status_labels=labels,billing_notice='',billing_email_enabled=False,billing_activation_text='Aktivasi dalam 1×24 jam setelah bukti bayar diterima.',billing_email_status='disabled')
 tpl=env.get_template('app.html')
 html=tpl.render(**common,billing_order=None,billing_active=None,billing_history=[],billing_proofs=[])
 assert 'Kapasitas paket FREE &amp; PRO' in html and '<strong>100</strong>' in html
@@ -26,7 +26,7 @@ assert 'name="whatsapp" type="tel" value="+6281234567890"' in html
 assert 'Nama perusahaan / PT' in html and 'Nama PIC' in html and 'Nomor WhatsApp' in html and 'Buat invoice PRO' in html
 plan_context=dict(common,title='Informasi Paket & Versi',request=NS(url=NS(path='/settings/plan'),query_params={}),plan_info=True,subscription=subscription_info('free',''))
 plan_html=tpl.render(**plan_context)
-for field in ('v3.6.2','Kapasitas paket FREE &amp; PRO','<strong>100</strong>','Faktur penjualan &amp; pembelian (per bulan)','<strong>10</strong>','10 penjualan + 10 pembelian','1.000 gabungan'):
+for field in ('v3.7.1','Kapasitas paket FREE &amp; PRO','<strong>100</strong>','Faktur penjualan &amp; pembelian (per bulan)','<strong>10</strong>','10 penjualan + 10 pembelian','2.000 gabungan'):
     assert field in plan_html,field
 
 for status in labels:

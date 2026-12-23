@@ -1,6 +1,6 @@
-# aciscounting.id v3.6.2 — Fix Origin null Admin Railway
+# aciscounting.id v3.7.1 — Rincian Stok FREE & 10 Gudang PRO
 
-**Versi terbaru:** lihat [README_UPDATE_v3.6.2.md](README_UPDATE_v3.6.2.md). Perbaikan kebijakan referrer pada form admin dan validasi token keamanan untuk login serta seluruh tindakan admin. Semua data, harga, kapasitas dan fitur sebelumnya dipertahankan.
+**Versi terbaru:** lihat [README_UPDATE_v3.7.1.md](README_UPDATE_v3.7.1.md). Rincian Mutasi Stok tersedia untuk FREE dan PRO; PRO maksimal 10 gudang dan 3 pengguna termasuk Owner. Ekspor, rincian valuasi, dan rekonsiliasi bank tetap PRO. Riwayat: [v3.7.0](README_UPDATE_v3.7.0.md).
 
 # aciscounting.id v3.6.1 — Fix Origin Admin Railway
 

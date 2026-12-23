@@ -6,7 +6,7 @@ class QuotaPolicyTests(unittest.TestCase):
         self.assertEqual([master_limit('FREE', k) for k in ('item','customer','supplier','warehouse')],[10,10,10,1])
         self.assertIsNone(master_limit('FREE','coa'))
         self.assertEqual(master_limit('PRO','item'),2000)
-        self.assertEqual(master_limit('PRO','warehouse'),3)
+        self.assertEqual(master_limit('PRO','warehouse'),10)
         for k in ('customer','supplier','coa'):
             self.assertIsNone(master_limit('PRO',k))
 
@@ -43,18 +43,20 @@ class QuotaPolicyTests(unittest.TestCase):
         self.assertIsNone(document_quota_error('FREE','opening',counts))
 
     def test_existing_pro_capacity_and_expiry_rules(self):
-        counts={'sale':500,'purchase':499,'cash_in':9999,'journal':9999}
+        counts={'sale':1000,'purchase':999,'cash_in':9999,'journal':9999}
         for k in ('sale','purchase','cash_in','journal','sale_receipt','purchase_payment'):
             self.assertIsNone(document_quota_error('PRO',k,counts))
         counts['sale']+=1
-        self.assertIn('1000 faktur/bulan',document_quota_error('PRO','purchase',counts))
+        self.assertIn('2000 faktur/bulan',document_quota_error('PRO','purchase',counts))
         self.assertIsNone(document_quota_error('PRO','journal',counts))
         self.assertIn('10 faktur/bulan',document_quota_error('FREE','sale',counts))
 
     def test_comparison_is_policy_derived(self):
         rows={label:(free,pro) for label,free,pro in quota_rows()}
         self.assertEqual(rows['Barang & Jasa'],('10','2.000'))
-        self.assertEqual(rows['Faktur penjualan & pembelian (per bulan)'],('10 penjualan + 10 pembelian','1.000 gabungan'))
+        self.assertEqual(rows['Gudang'],('1','10'))
+        self.assertEqual(rows['Pengguna (termasuk Owner)'],('1','3'))
+        self.assertEqual(rows['Faktur penjualan & pembelian (per bulan)'],('10 penjualan + 10 pembelian','2.000 gabungan'))
         self.assertEqual(rows['Total transaksi operasional (per bulan)'][0],'100')
 
 if __name__=='__main__':unittest.main()

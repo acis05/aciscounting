@@ -90,7 +90,7 @@ class AccessIntegrationTests(unittest.TestCase):
         html=self.client.get('/settings/plan').text
         self.assertIn('FREE · PRO berakhir',html)
         self.assertIn('Rp388.000',html)
-        self.assertIn('Rp388.000',self.client.get('/settings/upgrade').text)
+        self.assertIn('Rp 388.000',self.client.get('/settings/upgrade').text)
         self.assertEqual(self.client.get('/documents/sale/template.xlsx').status_code,403)
 
 if __name__=='__main__':

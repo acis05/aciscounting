@@ -26,7 +26,9 @@ from app.party_ledger import party_ledger, party_export_rows
 from app.business_analytics import smart_audit, price_intelligence, cash_bridge, cents
 from app import billing as bill
 from app.dashboard_ui import dashboard_metrics, document_url
-from app.quotas import FREE_LIMITS, MASTER_LABELS, INVOICE_KINDS as QUOTA_INVOICE_KINDS, master_limit, document_quota_error, quota_rows
+from app.quotas import FREE_LIMITS, MASTER_LABELS, INVOICE_KINDS as QUOTA_INVOICE_KINDS, master_limit, document_quota_error, quota_rows, PRO_USER_LIMIT
+from app.inventory_detail import inventory_detail, export_detail, TITLES as DETAIL_TITLES
+from app import bank_reconciliation as br
 from app.contacts import contact_phone, wa_link, contact_matches, USER_WHATSAPP_COLUMN_SQLITE, USER_WHATSAPP_COLUMN_POSTGRES
 
 D=Decimal
@@ -81,6 +83,16 @@ class BillingProof(Base):
  __tablename__='billing_proofs';id=Column(Integer,primary_key=True);invoice_id=Column(Integer,ForeignKey('billing_invoices.id'),index=True,nullable=False);sender_name=Column(String(120),nullable=False);payment_date=Column(String(10),nullable=False);note=Column(String(240),default='');mime=Column(String(40),nullable=False);extension=Column(String(5),nullable=False);sha256=Column(String(64),index=True,nullable=False);size=Column(Integer,nullable=False);data=deferred(Column(LargeBinary,nullable=False));created_at=Column(DateTime,default=datetime.utcnow,nullable=False)
 class BillingEmail(Base):
  __tablename__='billing_emails';id=Column(Integer,primary_key=True);invoice_id=Column(Integer,ForeignKey('billing_invoices.id'),index=True,nullable=False);kind=Column(String(30),nullable=False);recipient=Column(String(200),nullable=False);subject=Column(String(240),nullable=False);body=Column(Text,nullable=False);status=Column(String(20),default='queued',nullable=False);created_at=Column(DateTime,default=datetime.utcnow,nullable=False);sent_at=Column(DateTime)
+# Reconciliation is independent of the accounting ledger, additive schema.
+class BankStatementBatch(Base):
+ __tablename__='bank_statement_batches'
+ id=Column(Integer,primary_key=True);company_id=Column(Integer,index=True,nullable=False);account_id=Column(Integer,nullable=False);digest=Column(String(64),nullable=False);created_at=Column(DateTime,default=datetime.utcnow)
+ __table_args__=(UniqueConstraint('company_id','account_id','digest'),)
+class BankStatementRow(Base):
+ __tablename__='bank_statement_rows'
+ id=Column(Integer,primary_key=True);company_id=Column(Integer,index=True,nullable=False);account_id=Column(Integer,nullable=False);batch_id=Column(Integer,ForeignKey('bank_statement_batches.id'),index=True,nullable=False)
+ date=Column(String(10),nullable=False);description=Column(String(300),default='');reference=Column(String(120),default='');amount=Column(Numeric(18,2),nullable=False)
+ match_doc_id=Column(Integer);match_signature=Column(String(64));__table_args__=(UniqueConstraint('company_id','account_id','match_doc_id'),)
 Base.metadata.create_all(engine)
 # Additive schema migration for PostgreSQL and SQLite; no existing columns removed.
 from sqlalchemy import inspect, text as sqltext
@@ -195,7 +207,7 @@ def enforce_master_limit(s,cid,kind,additional=1):
  if limit is None:return
  current=s.query(func.count(Master.id)).filter_by(company_id=cid,kind=kind).scalar() or 0
  if current+additional>limit:
-  if plan=='PRO':raise HTTPException(403,'Batas PRO 2000 barang/jasa' if kind=='item' else 'Batas PRO 3 gudang')
+  if plan=='PRO':raise HTTPException(403,f'Batas PRO {limit} barang/jasa' if kind=='item' else f'Batas PRO {limit} gudang')
   label=MASTER_LABELS.get(kind,kind)
   suffix=' Upgrade PRO untuk menambah.' if plan=='FREE' else ''
   raise HTTPException(403,f'Batas {plan} {label}: {limit} data.{suffix}')
@@ -1119,6 +1131,7 @@ async def master_edit(req:Request,kind:str,mid:int,code:str=Form(...),name:str=F
    data['system_code']=system
    # Account classification drives financial reports: do not silently change system account class.
    data['type']=SYSTEM_CODES[system][1]
+  if data.get('type')!='bank' and s.query(BankStatementBatch.id).filter_by(company_id=u.company_id,account_id=mid).first():raise HTTPException(400,'Tipe akun bank tidak dapat diubah selama rekening koran masih tersimpan')
  x.code=code.strip()[:60];x.name=name.strip()[:180];x.extra=json.dumps(data)
  f=await req.form()
  if kind in ('coa','customer','supplier','item') and ('opening_balance' in f or (kind=='item' and 'opening_qty' in f)):
@@ -1127,6 +1140,7 @@ async def master_edit(req:Request,kind:str,mid:int,code:str=Form(...),name:str=F
 @app.post('/masters/{kind}/{mid}/delete')
 def master_delete(req:Request,kind:str,mid:int,s=Depends(db)):
  u=user(req,s);authorize(s,u,'delete','masters/'+kind);lock_company_ledger(s,u.company_id);x=master(s,u.company_id,kind,mid)
+ if kind=='coa' and s.query(BankStatementBatch.id).filter_by(company_id=u.company_id,account_id=mid).first():raise HTTPException(400,'Akun bank memiliki rekening koran yang diimpor')
  if kind=='coa' and (system_code(x) in SYSTEM_CODES or s.query(Journal).filter_by(company_id=u.company_id,account_id=mid).first()):raise HTTPException(400,'Akun sistem atau akun terpakai tidak bisa dihapus')
  if kind=='warehouse' and s.query(Stock).filter_by(company_id=u.company_id,warehouse_id=mid).first():raise HTTPException(400,'Gudang sudah memiliki mutasi')
  if kind=='item' and s.query(Stock).filter_by(company_id=u.company_id,item_id=mid).first():raise HTTPException(400,'Barang sudah memiliki mutasi')
@@ -1378,9 +1392,9 @@ def access_page(req:Request,role:str='admin',s=Depends(db)):
   role_rules=role_matrix(role,rules),role_labels=ROLES,selected_role=role,permissions_saved=req.session.pop('permissions_saved',False))
 @app.post('/access/add')
 def access_add(req:Request,name:str=Form(...),email:str=Form(...),password:str=Form(...),role:str=Form('viewer'),s=Depends(db)):
- u=user(req,s);owner_required(s,u)
+ u=user(req,s);owner_required(s,u);lock_company_ledger(s,u.company_id)
  if not is_pro(s,u.company_id):raise HTTPException(403,'Multi-user hanya tersedia di PRO')
- if s.query(func.count(User.id)).filter_by(company_id=u.company_id).scalar()>=3:raise HTTPException(403,'Batas PRO 3 pengguna')
+ if s.query(func.count(User.id)).filter_by(company_id=u.company_id).scalar()>=PRO_USER_LIMIT:raise HTTPException(403,f'Batas PRO {PRO_USER_LIMIT} pengguna')
  if role not in ('admin','accounting','sales','purchasing','viewer'):raise HTTPException(400,'Peran tidak valid')
  if len(password)<10:raise HTTPException(400,'Password minimal 10 karakter')
  if s.query(User).filter_by(email=email.strip().lower()).first():raise HTTPException(400,'Email sudah terdaftar')
@@ -1887,12 +1901,142 @@ def analytics_report(req,s,u,name,start,end,item_id,supplier_id,format):
   raise HTTPException(400,'Analisis ini tersedia dalam tampilan web. Gunakan fungsi cetak browser bila diperlukan.')
  return page(req,s,ANALYTICS_TITLES[name],**context)
 
+def detail_report(req,s,u,name,start,end,item_id,warehouse_id,format):
+ cid=u.company_id;valuation=name=='valuation_detail'
+ end=transaction_date(end or business_today().isoformat());start=transaction_date(start or end[:4]+'-01-01')
+ if start>end:raise HTTPException(400,'Periode tidak valid')
+ items={x.id:x for x in s.query(Master).filter_by(company_id=cid,kind='item').order_by(Master.code) if json.loads(x.extra or '{}').get('type','goods')=='goods'}
+ warehouses={x.id:x for x in s.query(Master).filter_by(company_id=cid,kind='warehouse').order_by(Master.code)}
+ if item_id and item_id not in items:raise HTTPException(404,'Barang tidak ditemukan')
+ if warehouse_id and (valuation or warehouse_id not in warehouses):raise HTTPException(400,'Filter gudang tidak valid')
+ docs={x.id:x for x in s.query(Document).filter_by(company_id=cid,status='posted').filter(Document.date<=end)}
+ q=s.query(Stock).filter(Stock.company_id==cid,Stock.date<=end,Stock.doc_id.in_(s.query(Document.id).filter_by(company_id=cid,status='posted')))
+ if item_id:q=q.filter(Stock.item_id==item_id)
+ if warehouse_id:q=q.filter(Stock.warehouse_id==warehouse_id)
+ groups=inventory_detail(q.all(),items,warehouses,docs,start,end,valuation)
+ period=f'Periode {start} s.d. {end}'
+ if format!='html':return export_detail(name,s.get(Company,cid).name,period,groups,format)
+ return page(req,s,DETAIL_TITLES[name],inventory_detail_name=name,inventory_groups=groups,detail_items=items.values(),detail_warehouses=warehouses.values(),detail_item_id=item_id,detail_warehouse_id=warehouse_id,report_start=start,report_end=end,report_period=period)
+
+RECON_PATH='/reports/bank_reconciliation'
+RECON_MODULE='reports/bank_reconciliation'
+def recon_user(req,s,action='view',csrf=None):
+ u=user(req,s);authorize(s,u,action,RECON_MODULE)
+ if action!='view':
+  billing_csrf(req,csrf);lock_company_ledger(s,u.company_id)
+ if not is_pro(s,u.company_id):raise HTTPException(403,'Smart Bank Reconciliation khusus paket PRO')
+ return u
+def recon_account(s,cid,account_id):
+ a=master(s,cid,'coa',account_id)
+ if account_type(a)!='bank':raise HTTPException(400,'Pilih akun bertipe Bank')
+ return a
+def recon_books(s,cid,account_id,start=None,end=None):
+ q=s.query(Journal).filter_by(company_id=cid,account_id=account_id)
+ if start:q=q.filter(Journal.date>=start)
+ if end:q=q.filter(Journal.date<=end)
+ js=q.all()
+ docs={d.id:d for d in s.query(Document).filter(Document.company_id==cid,Document.id.in_({j.doc_id for j in js}))}
+ return br.book_entries(js,docs)
+def recon_redirect(account_id,start='',end=''):
+ return go(RECON_PATH+f'?account_id={account_id}&start={start}&end={end}')
+def recon_window(start,end):
+ lo=max(date.min.toordinal(),date.fromisoformat(start).toordinal()-3)
+ hi=min(date.max.toordinal(),date.fromisoformat(end).toordinal()+3)
+ return date.fromordinal(lo).isoformat(),date.fromordinal(hi).isoformat()
+@app.get(RECON_PATH)
+def reconciliation(req:Request,account_id:int=0,start:str='',end:str='',s=Depends(db)):
+ u=recon_user(req,s);cid=u.company_id
+ end=transaction_date(end or business_today().isoformat());start=transaction_date(start or end[:7]+'-01')
+ if start>end:raise HTTPException(400,'Periode tidak valid')
+ accounts=[a for a in s.query(Master).filter_by(company_id=cid,kind='coa').order_by(Master.code) if account_type(a)=='bank']
+ if account_id:recon_account(s,cid,account_id)
+ elif accounts:account_id=accounts[0].id
+ rows=[];books=[];batches=[];summary=dict(incoming=ZERO,outgoing=ZERO,book_in=ZERO,book_out=ZERO,matched=0,unmatched=0,difference=ZERO)
+ if account_id:
+  lo,hi=recon_window(start,end)
+  entries=recon_books(s,cid,account_id,lo,hi)
+  all_rows=s.query(BankStatementRow).filter_by(company_id=cid,account_id=account_id).order_by(BankStatementRow.date,BankStatementRow.id).all()
+  occupied={r.match_doc_id for r in all_rows if r.match_doc_id}
+  valid={r.match_doc_id for r in all_rows if r.match_doc_id in entries and r.match_signature==entries[r.match_doc_id]['signature']}
+  for r in all_rows:
+   if not start<=r.date<=end:continue
+   e=entries.get(r.match_doc_id)
+   confirmed=bool(e and r.match_signature==e['signature'])
+   options=br.match_candidates(r,entries,occupied) if not r.match_doc_id else []
+   rows.append(dict(row=r,confirmed=confirmed,stale=bool(r.match_doc_id and not confirmed),match=e if confirmed else None,candidates=options))
+   summary['matched' if confirmed else 'unmatched']+=1
+   summary['incoming']+=max(ZERO,r.amount);summary['outgoing']+=max(ZERO,-r.amount)
+  for e in sorted(entries.values(),key=lambda v:(v['date'],v['id'])):
+   if not start<=e['date']<=end:continue
+   summary['book_in']+=max(ZERO,e['amount']);summary['book_out']+=max(ZERO,-e['amount'])
+   if e['id'] not in valid:books.append(e)
+  summary['difference']=summary['incoming']-summary['outgoing']-summary['book_in']+summary['book_out']
+  batchids={x['row'].batch_id for x in rows}
+  for b in s.query(BankStatementBatch).filter(BankStatementBatch.company_id==cid,BankStatementBatch.account_id==account_id,BankStatementBatch.id.in_(batchids)).order_by(BankStatementBatch.id.desc()):
+   brs=[r for r in all_rows if r.batch_id==b.id]
+   batches.append(dict(id=b.id,start=min(r.date for r in brs),end=max(r.date for r in brs),count=len(brs)))
+ return page(req,s,'Smart Bank Reconciliation',recon_page=True,recon_accounts=accounts,recon_account_id=account_id,recon_rows=rows,recon_books=books,recon_summary=summary,recon_batches=batches,recon_csrf=billing_token(req),report_start=start,report_end=end,recon_notice=req.session.pop('recon_notice',''))
+@app.get(RECON_PATH+'/template.xlsx')
+def recon_template(req:Request,s=Depends(db)):
+ recon_user(req,s)
+ return Response(br.template_bytes(),media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':'attachment; filename="template_rekening_koran.xlsx"'})
+@app.post(RECON_PATH+'/import')
+def recon_import(req:Request,account_id:int=Form(...),csrf:str=Form(...),file:UploadFile=File(...),s=Depends(db)):
+ u=recon_user(req,s,'create',csrf);cid=u.company_id;recon_account(s,cid,account_id)
+ try:rows=br.read_statement(file.file.read(br.MAX_BYTES+1))
+ except ValueError as exc:raise HTTPException(400,str(exc))
+ digest=br.statement_digest(rows)
+ if s.query(BankStatementBatch).filter_by(company_id=cid,account_id=account_id,digest=digest).first():raise HTTPException(400,'File dengan mutasi yang sama sudah diimpor')
+ # Prevent importing overlapping bank days by mistake; one complete statement per day.
+ dates={r['date'] for r in rows}
+ if s.query(BankStatementRow.id).filter(BankStatementRow.company_id==cid,BankStatementRow.account_id==account_id,BankStatementRow.date.in_(dates)).first():raise HTTPException(400,'Ada tanggal mutasi yang sudah diimpor. Hapus batch sebelumnya dahulu jika perlu koreksi, atau impor tanggal baru saja.')
+ batch=BankStatementBatch(company_id=cid,account_id=account_id,digest=digest);s.add(batch);s.flush()
+ for r in rows:s.add(BankStatementRow(company_id=cid,account_id=account_id,batch_id=batch.id,**r))
+ audit(s,u,'import','bank_reconciliation',batch.id,f'{len(rows)} mutasi rekening')
+ s.commit();req.session['recon_notice']=f'{len(rows)} mutasi berhasil diimpor.'
+ return recon_redirect(account_id,min(dates),max(dates))
+@app.post(RECON_PATH+'/{rid}/match')
+def recon_match(req:Request,rid:int,doc_id:int=Form(...),csrf:str=Form(...),start:str=Form(''),end:str=Form(''),s=Depends(db)):
+ u=recon_user(req,s,'edit',csrf);cid=u.company_id
+ r=owned(s,BankStatementRow,rid,cid);recon_account(s,cid,r.account_id)
+ start=transaction_date(start or r.date);end=transaction_date(end or r.date)
+ if start>end:raise HTTPException(400,'Periode tidak valid')
+ if r.match_doc_id:raise HTTPException(400,'Batalkan pencocokan lama terlebih dahulu')
+ lo,hi=recon_window(r.date,r.date)
+ entries=recon_books(s,cid,r.account_id,lo,hi)
+ occupied={x.match_doc_id for x in s.query(BankStatementRow).filter_by(company_id=cid,account_id=r.account_id) if x.match_doc_id}
+ e=next((e for e in br.match_candidates(r,entries,occupied) if e['id']==doc_id),None)
+ if not e:raise HTTPException(400,'Transaksi tidak cocok atau sudah direkonsiliasi. Muat ulang halaman.')
+ r.match_doc_id=doc_id;r.match_signature=e['signature'];audit(s,u,'match','bank_reconciliation',r.id,e['number']);s.commit()
+ req.session['recon_notice']='Pencocokan berhasil dikonfirmasi.'
+ return recon_redirect(r.account_id,transaction_date(start or r.date),transaction_date(end or r.date))
+@app.post(RECON_PATH+'/{rid}/unmatch')
+def recon_unmatch(req:Request,rid:int,csrf:str=Form(...),start:str=Form(''),end:str=Form(''),s=Depends(db)):
+ u=recon_user(req,s,'edit',csrf);r=owned(s,BankStatementRow,rid,u.company_id)
+ start=transaction_date(start or r.date);end=transaction_date(end or r.date)
+ if start>end:raise HTTPException(400,'Periode tidak valid')
+ r.match_doc_id=None;r.match_signature=None;audit(s,u,'unmatch','bank_reconciliation',r.id);s.commit()
+ req.session['recon_notice']='Pencocokan dibatalkan. Jurnal tidak berubah.'
+ return recon_redirect(r.account_id,transaction_date(start or r.date),transaction_date(end or r.date))
+@app.post(RECON_PATH+'/batch/{bid}/delete')
+def recon_delete(req:Request,bid:int,csrf:str=Form(...),start:str=Form(''),end:str=Form(''),s=Depends(db)):
+ u=recon_user(req,s,'delete',csrf);b=owned(s,BankStatementBatch,bid,u.company_id)
+ aid=b.account_id
+ start=transaction_date(start) if start else '';end=transaction_date(end) if end else ''
+ if start and end and start>end:raise HTTPException(400,'Periode tidak valid')
+ s.query(BankStatementRow).filter_by(company_id=u.company_id,batch_id=bid).delete(synchronize_session=False)
+ audit(s,u,'delete','bank_reconciliation',bid,'Hapus batch rekening koran (tanpa perubahan jurnal)');s.delete(b);s.commit()
+ req.session['recon_notice']='Batch mutasi dan pencocokan terkait telah dihapus. Jurnal tetap utuh.'
+ return recon_redirect(aid,transaction_date(start) if start else '',transaction_date(end) if end else '')
+
+
 @app.get('/reports/{name}')
-def report(req:Request,name:str,format:str='html',start:str='',end:str='',account_id:int=0,item_id:int=0,supplier_id:int=0,s=Depends(db)):
+def report(req:Request,name:str,format:str='html',start:str='',end:str='',account_id:int=0,item_id:int=0,supplier_id:int=0,warehouse_id:int=0,s=Depends(db)):
  u=user(req,s);authorize(s,u,'view','reports/'+name);cid=u.company_id
  if format not in ('html','xlsx','pdf'):raise HTTPException(400,'Format laporan tidak valid')
  if format in ('xlsx','pdf') and not is_pro(s,cid):raise HTTPException(403,'Ekspor Excel dan PDF hanya tersedia pada paket PRO')
- if name=='valuation' and not is_pro(s,cid):raise HTTPException(403,'Laporan Valuasi Persediaan khusus paket PRO')
+ if name in ('valuation','valuation_detail','bank_reconciliation') and not is_pro(s,cid):raise HTTPException(403,'Fitur ini khusus paket PRO')
+ if name in DETAIL_TITLES:return detail_report(req,s,u,name,start,end,item_id,warehouse_id,format)
  if name=='cashflow' and not is_pro(s,cid):raise HTTPException(403,'Laporan Arus Kas tersedia pada paket PRO')
  if name in ('assets',):raise HTTPException(404,'Modul aset tetap tidak tersedia')
  if name in ANALYTICS_TITLES:return analytics_report(req,s,u,name,start,end,item_id,supplier_id,format)
