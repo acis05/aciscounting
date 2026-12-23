@@ -1,0 +1,72 @@
+<!doctype html><html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#10263d"><title>Panduan Mulai · aciscounting.id</title><link rel="icon" href="/static/aciscounting-icon.png"><link rel="stylesheet" href="/static/easy-start.css?v=380"></head>
+<body data-experience-module="{{module}}" data-experience-csrf="{{csrf}}">
+<header class="easy-header"><a href="{{'/easy-start' if view!='welcome' else '/settings/experience'}}"><img src="/static/aciscounting-icon.png" alt=""> aciscounting.id</a>{% if view!='welcome' or not pending %}<a href="/" class="plain">Dashboard</a>{% else %}<form action="/easy-start/choose" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><button class="plain" name="choice" value="skip">Lewati</button></form>{% endif %}</header>
+<main>
+{% if view=='welcome' %}
+<div class="hero"><p class="eyebrow">PANDUAN MULAI</p><h1>Halo, {{user.name}}!</h1><p>Apa yang ingin Anda lakukan hari ini?</p><p class="muted">Akun Kas, Bank, Penjualan dan akun dasar sudah tersedia. Tidak perlu mengatur COA untuk mulai mencatat transaksi biasa.</p></div>
+<form action="/easy-start/choose" method="post"><input type="hidden" name="csrf" value="{{csrf}}">
+<section class="mode-box"><label for="welcome-mode">Tampilan aplikasi</label><select name="mode" id="welcome-mode"><option value="simple" {{'selected' if pending or mode=='simple' else ''}}>Simpel — menu yang sering dipakai</option><option value="complete" {{'selected' if not pending and mode=='complete' else ''}}>Lengkap — semua menu sesuai paket</option></select><small>Dapat diubah kapan saja. Data dan fitur paket tidak berubah.</small></section>
+<div class="choices">
+{% if 'sale' in tasks %}<button name="choice" value="sale" class="choice"><span class="symbol">▤</span><span><strong>Buat invoice penjualan</strong><small>Catat penjualan, lalu cetak faktur.</small></span><span class="arrow">→</span></button>{% endif %}
+{% if 'cash_in' in tasks %}<button name="choice" value="cash_in" class="choice"><span class="symbol">↙</span><span><strong>Catat pemasukan</strong><small>Uang masuk dari pendapatan tunai.</small></span><span class="arrow">→</span></button>{% endif %}
+{% if 'cash_out' in tasks %}<button name="choice" value="cash_out" class="choice"><span class="symbol">↗</span><span><strong>Catat pengeluaran</strong><small>Bayar biaya operasional tunai.</small></span><span class="arrow">→</span></button>{% endif %}
+<button name="choice" value="demo" class="choice"><span class="symbol">◎</span><span><strong>Coba dengan data contoh</strong><small>Lihat laporan, stok dan invoice tanpa mengubah data bisnis.</small></span><span class="arrow">→</span></button></div>
+<button name="choice" value="skip" class="secondary full">Langsung ke dashboard</button></form>
+{% elif view=='mode' %}
+<a class="plain" href="/">← Kembali</a><h1>Mode tampilan</h1><p class="muted">Pengaturan untuk akun Anda saja. Tidak mengubah pembukuan, paket atau hak akses.</p>
+<form action="/easy-start/choose" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><section class="panel"><label class="mode-option"><input type="radio" name="mode" value="simple" {{'checked' if mode=='simple' else ''}}><span><strong>Mode Simpel</strong><small>Fokus pada kas, penjualan, pembelian, stok, dan laporan utama.</small></span></label><label class="mode-option"><input type="radio" name="mode" value="complete" {{'checked' if mode=='complete' else ''}}><span><strong>Mode Lengkap</strong><small>Semua menu yang diizinkan, seperti sebelumnya.</small></span></label><button name="choice" value="mode" class="primary full">Simpan tampilan</button></section></form>
+<a class="secondary full" href="/easy-start">Buka panduan mulai</a>
+{% elif view=='transaction' %}
+<a class="plain" href="/easy-start">← Pilih tindakan lain</a><h1>{{tasks[kind]}}</h1><p class="muted">Transaksi asli · langsung tercatat ke jurnal saat disimpan.</p>
+{% if error %}<p class="error" role="alert">{{error}} Isian Anda tetap tersedia.</p>{% endif %}
+<form method="post" action="/easy-start/transaction" class="panel easy-transaction" data-easy-form>
+<input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="kind" value="{{kind}}"><input type="hidden" name="quick_nonce" value="{{quick_nonce}}">
+<div class="fields"><label>Tanggal<input type="date" name="date" value="{{values.get('date',today)}}" required></label><label>Nomor (opsional)<input name="number" value="{{values.get('number','')}}" maxlength="60" placeholder="Dibuat otomatis"></label></div>
+{% if kind=='sale' %}
+<label>Pelanggan<select name="customer" required><option value="">Pilih pelanggan</option>{% for x in customers %}<option value="{{x.id}}" {{'selected' if values.get('customer')==x.id|string else ''}}>{{x.name}}</option>{% endfor %}{% if create_customer %}<option value="new" {{'selected' if values.get('customer')=='new' or not customers else ''}}>＋ Pelanggan baru</option>{% endif %}</select></label>
+<div data-show="customer:new"><label>Nama pelanggan baru<input name="customer_name" value="{{values.get('customer_name','')}}" maxlength="180" placeholder="Nama pelanggan"></label></div>
+<label>Barang / jasa<select name="item" required><option value="">Pilih barang/jasa</option>{% for x in items %}<option value="{{x.id}}" data-price="{{x.price}}" data-type="{{x.type}}" {{'selected' if values.get('item')==x.id|string else ''}}>{{x.name}} ({{'barang' if x.type=='goods' else 'jasa'}})</option>{% endfor %}{% if create_item %}<option value="new" data-type="service" {{'selected' if values.get('item')=='new' or not items else ''}}>＋ Jasa baru (tanpa stok)</option>{% endif %}</select></label>
+<div data-show="item:new"><label>Nama jasa baru<input name="service_name" value="{{values.get('service_name','')}}" maxlength="180" placeholder="Contoh: Jasa desain"></label></div>
+{% if create_item %}<small>Untuk membuat barang persediaan baru, gunakan <a href="/masters/item">Master Barang &amp; Jasa</a> dan isi stok/pembelian terlebih dahulu.</small>{% endif %}
+<div data-show="goods"><label>Gudang<select name="warehouse"><option value="">Pilih gudang</option>{% for x in warehouses %}<option value="{{x.id}}" {{'selected' if values.get('warehouse')==x.id|string or warehouses|length==1 else ''}}>{{x.name}}</option>{% endfor %}</select></label></div>
+<div class="fields"><label>Jumlah<input type="number" name="qty" min="0.0001" step="0.0001" value="{{values.get('qty','1')}}" required></label><label>Harga satuan (Rp)<input type="number" name="price" min="0.01" step="0.01" value="{{values.get('price','')}}" placeholder="0" required></label></div>
+<label>PPN<select name="tax_rate">{% for rate in ['0','11','12'] %}<option value="{{rate}}" {{'selected' if values.get('tax_rate','0')==rate else ''}}>{{rate}}%</option>{% endfor %}</select></label>
+<label>Pembayaran<select name="pay_method"><option value="cash" {{'selected' if values.get('pay_method','cash')=='cash' else ''}}>Tunai / langsung lunas</option><option value="credit" {{'selected' if values.get('pay_method')=='credit' else ''}}>Belum dibayar (piutang)</option></select></label>
+<div data-show="pay_method:credit"><label>Jatuh tempo<input type="date" name="due_date" value="{{values.get('due_date','')}}"></label></div>
+{% else %}
+<p class="hint">{{'Khusus pendapatan yang langsung diterima, bukan modal, pinjaman atau pelunasan piutang.' if kind=='cash_in' else 'Khusus biaya operasional yang langsung dibayar, bukan pembelian stok atau pelunasan hutang.'}}</p>
+<label>Jenis {{'pendapatan' if kind=='cash_in' else 'biaya'}}<select name="account" required>{% for x in counter %}<option value="{{x.code}}" {{'selected' if values.get('account')==x.code else ''}}>{{x.name}} · {{x.code}}</option>{% endfor %}</select></label>
+<label>Nominal (Rp)<input type="number" name="amount" min="0.01" step="0.01" value="{{values.get('amount','')}}" placeholder="0" required></label>
+{% endif %}
+<div {% if kind=='sale' %}data-show="pay_method:cash"{% endif %}><label>{{'Masuk ke' if kind!='cash_out' else 'Dibayar dari'}}<select name="cash_bank_account" {% if kind!='sale' %}required{% endif %}>{% for x in accounts %}<option value="{{x.code}}" {{'selected' if values.get('cash_bank_account')==x.code else ''}}>{{x.name}} · {{x.code}}</option>{% endfor %}</select></label></div>
+<label>Catatan (opsional)<input name="memo" maxlength="180" value="{{values.get('memo','')}}" placeholder="Keterangan transaksi"></label>
+<div class="total"><span>{{'Total faktur' if kind=='sale' else 'Nominal transaksi'}}</span><strong id="easy-total">Rp 0</strong></div>
+<button type="submit" class="primary full">Simpan dan catat jurnal</button>
+<small>Periksa nominal, tanggal, dan akun sebelum menyimpan.</small></form>
+<a class="secondary full" href="/documents/{{kind}}">Gunakan formulir lengkap</a>
+{% elif view=='success' %}
+<section class="panel success"><span class="check">✓</span><h1>Berhasil dicatat!</h1><p>{{task}} · {{doc.number}}</p><strong class="amount">{{cash(amount)}}</strong><p class="muted">Jurnal otomatis sudah terbentuk. Laporan dan saldo terkait telah diperbarui.</p>
+{% if doc.kind=='sale' %}<a class="primary full" href="/documents/sale/{{doc.id}}/print/invoice" target="_blank" rel="noopener">Cetak invoice</a>{% endif %}
+{% if can('reports/profit') %}<a class="secondary full" href="/reports/profit">Lihat laporan laba rugi</a>{% endif %}
+<a class="secondary full" href="/documents/{{doc.kind}}?view=list">Lihat daftar transaksi</a><a class="plain" href="/">Kembali ke dashboard</a></section>
+{% elif view=='demo' %}
+<a class="plain" href="/easy-start">← Panduan mulai</a>
+<div class="demo-banner"><strong>DATA CONTOH · BUKAN DATA PERUSAHAAN</strong><p>Simulasi baca-saja. Tidak menambah transaksi, stok, atau kuota bisnis Anda.</p></div>
+<h1>{% if panel=='dashboard' %}Toko Contoh{% elif panel=='invoice' %}Contoh faktur{% elif panel=='delivery' %}Contoh surat jalan{% elif panel=='stock' %}Mutasi stok{% elif panel=='reports' %}Laporan keuangan{% else %}Jurnal otomatis{% endif %}</h1>
+<nav class="demo-nav">{% for k,label in [('dashboard','Ringkasan'),('invoice','Invoice'),('delivery','Surat Jalan'),('stock','Stok'),('reports','Laporan'),('journal','Jurnal')] %}<a class="{{'selected' if panel==k else ''}}" href="/easy-start/demo?panel={{k}}">{{label}}</a>{% endfor %}</nav>
+{% if panel=='dashboard' %}
+<div class="demo-grid">{% for label,value in [('Penjualan','480.000'),('Laba bersih','80.000'),('Kas & Bank','4.380.000'),('Persediaan','700.000')] %}<article class="panel"><small>{{label}}</small><strong>Rp {{value}}</strong></article>{% endfor %}</div>
+<section class="panel"><h2>Transaksi contoh</h2><div class="statrow"><span>Modal awal</span><b>Rp 5.000.000</b></div><div class="statrow"><span>Pembelian 10 produk</span><b>Rp 1.000.000</b></div><div class="statrow"><span>Penjualan 3 produk</span><b>Rp 480.000</b></div><div class="statrow"><span>Beban operasional</span><b>Rp 100.000</b></div></section>
+{% elif panel in ('invoice','delivery') %}
+<section class="panel demo-print"><p class="eyebrow">SIMULASI — BUKAN DOKUMEN SAH</p><h2>{{'FAKTUR PENJUALAN' if panel=='invoice' else 'SURAT JALAN'}}</h2><p>Toko Contoh · DEMO-001</p><p>Pelanggan Contoh<br>Gudang Utama</p><table><thead><tr><th>Barang</th><th>Qty</th>{% if panel=='invoice' %}<th>Jumlah</th>{% endif %}</tr></thead><tbody><tr><td>Produk Contoh</td><td>3</td>{% if panel=='invoice' %}<td>Rp 480.000</td>{% endif %}</tr></tbody></table>{% if panel=='invoice' %}<p class="sum">Lunas · Rp 480.000</p>{% else %}<p>Barang diterima dengan baik.</p>{% endif %}</section><button type="button" class="secondary full print-demo">Cetak contoh</button>
+{% elif panel=='stock' %}
+<section class="panel"><h2>Produk Contoh · Gudang Utama</h2><div class="statrow"><span>Qty awal</span><b>0</b></div><div class="statrow"><span>Masuk</span><b>10</b></div><div class="statrow"><span>Keluar</span><b>3</b></div><div class="statrow"><span>Qty akhir</span><b>7</b></div><div class="statrow"><span>Nilai stok akhir</span><b>Rp 700.000</b></div></section>
+{% elif panel=='reports' %}
+<section class="panel"><h2>Laba Rugi</h2><div class="statrow"><span>Pendapatan</span><b>Rp 480.000</b></div><div class="statrow"><span>HPP</span><b>Rp 300.000</b></div><div class="statrow"><span>Laba kotor</span><b>Rp 180.000</b></div><div class="statrow"><span>Beban operasional</span><b>Rp 100.000</b></div><div class="statrow sum"><span>Laba bersih</span><b>Rp 80.000</b></div></section><section class="panel"><h2>Neraca</h2><div class="statrow"><span>Kas & Bank</span><b>Rp 4.380.000</b></div><div class="statrow"><span>Persediaan</span><b>Rp 700.000</b></div><div class="statrow sum"><span>Total aset</span><b>Rp 5.080.000</b></div><div class="statrow"><span>Hutang</span><b>Rp 0</b></div><div class="statrow"><span>Modal</span><b>Rp 5.000.000</b></div><div class="statrow"><span>Laba tahun ini</span><b>Rp 80.000</b></div><div class="statrow sum"><span>Total kewajiban & ekuitas</span><b>Rp 5.080.000</b></div></section>
+{% else %}
+<section class="panel"><h2>Jurnal penjualan tunai</h2><table><thead><tr><th>Akun</th><th>Debit</th><th>Kredit</th></tr></thead><tbody><tr><td>Kas</td><td>480.000</td><td>–</td></tr><tr><td>Penjualan</td><td>–</td><td>480.000</td></tr><tr><td>HPP</td><td>300.000</td><td>–</td></tr><tr><td>Persediaan</td><td>–</td><td>300.000</td></tr></tbody></table><p class="muted">Total debit dan kredit masing-masing Rp 780.000.</p></section>
+{% endif %}
+<a class="primary full" href="/easy-start">Mulai dengan data bisnis saya</a>
+{% endif %}
+<footer>aciscounting.id · v{{app_version}}</footer></main>
+<script src="/static/number-format.js?v=380"></script><script src="/static/easy-start.js?v=380"></script><script src="/static/experience.js?v=380"></script></body></html>

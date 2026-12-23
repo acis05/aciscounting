@@ -29,6 +29,7 @@ from app.dashboard_ui import dashboard_metrics, document_url
 from app.quotas import FREE_LIMITS, MASTER_LABELS, INVOICE_KINDS as QUOTA_INVOICE_KINDS, master_limit, document_quota_error, quota_rows, PRO_USER_LIMIT
 from app.inventory_detail import inventory_detail, export_detail, TITLES as DETAIL_TITLES
 from app import bank_reconciliation as br
+from app import easy_start as es
 from app.contacts import contact_phone, wa_link, contact_matches, USER_WHATSAPP_COLUMN_SQLITE, USER_WHATSAPP_COLUMN_POSTGRES
 
 D=Decimal
@@ -54,6 +55,14 @@ class User(Base):
  __tablename__='users';id=Column(Integer,primary_key=True);email=Column(String(200),unique=True,nullable=False);name=Column(String(120));password=Column(String(300));company_id=Column(Integer,ForeignKey('companies.id'));suspended=Column(Boolean,default=False);must_change_password=Column(Boolean,default=False);whatsapp=Column(String(24),nullable=False,default='',server_default='')
 class UsageEvent(Base):
  __tablename__='usage_events';id=Column(Integer,primary_key=True);user_id=Column(Integer,index=True,nullable=False);company_id=Column(Integer,index=True,nullable=False);action=Column(String(40),nullable=False);created_at=Column(DateTime,default=datetime.utcnow,index=True)
+class UserExperience(Base):
+ # No backfill: users from older versions deliberately have no pending welcome.
+ __tablename__='user_experiences'
+ user_id=Column(Integer,ForeignKey('users.id'),primary_key=True)
+ mode=Column(String(12),nullable=False,default='complete')
+ state=Column(String(12),nullable=False,default='done')
+ new_account=Column(Boolean,nullable=False,default=False)
+ created_at=Column(DateTime,default=datetime.utcnow,nullable=False)
 class Company(Base):
  __tablename__='companies';id=Column(Integer,primary_key=True);name=Column(String(150),nullable=False);theme=Column(String(30),default='ocean');locked_through=Column(String(10),default='');cutoff_date=Column(String(10),default='');plan=Column(String(10),default='free');pro_until=Column(String(10),default='')
 class Master(Base):
@@ -123,6 +132,7 @@ app.add_middleware(ScopedSessionMiddleware,secret_key=SESSION_SECRET,https_only=
 ROOT=os.path.dirname(__file__);tplfilter=lambda v: json.loads(v or '{}');app.mount('/static',StaticFiles(directory=ROOT+'/static'),name='static');tpl=Jinja2Templates(directory=ROOT+'/templates');tpl.env.filters['from_json']=tplfilter;tpl.env.filters['qtyfmt']=format_quantity;tpl.env.filters['decimal_amount']=dec
 @app.exception_handler(HTTPException)
 async def friendly_error(req:Request,exc:HTTPException):
+ track_error(req,exc.status_code,exc.detail)
  if req.url.path.startswith('/health') or 'application/json' in req.headers.get('accept',''):
   return Response(content=json.dumps({'detail':str(exc.detail)}),status_code=exc.status_code,media_type='application/json')
  if admin_path(req.url.path):
@@ -171,7 +181,12 @@ async def billing_upload_limit(req:Request,call_next):
   except ValueError:length=0
   if length>bill.PROOF_MAX+128*1024:
    return await friendly_error(req,HTTPException(413,'Bukti pembayaran maksimal 5 MB.'))
- return await call_next(req)
+ try:
+  response=await call_next(req)
+ except Exception:
+  track_error(req,500,'');raise
+ if response.status_code==422 or response.status_code>=500:track_error(req,response.status_code,'')
+ return response
 
 @app.get('/health')
 def health():return {'status':'ok'}
@@ -275,6 +290,36 @@ def audit(s,u,action,entity,entity_id,detail=''):
  s.add(Activity(company_id=u.company_id,user_id=u.id,action=action,entity=entity,entity_id=entity_id,detail=str(detail)[:3000]))
 def usage(s,u,action):
  s.add(UsageEvent(user_id=u.id,company_id=u.company_id,action=action))
+EXPERIENCE_MODULES,EXPERIENCE_LABELS=es.module_map(MODULES)
+def experience_mode(s,u):
+ x=s.get(UserExperience,u.id)
+ return x.mode if x and x.mode in ('simple','complete') else 'complete'
+def welcome_pending(s,u):
+ x=s.get(UserExperience,u.id)
+ if not x or x.state!='pending':return False
+ c=s.get(Company,u.company_id)
+ # Paid/previously paid companies and any established company continue untouched.
+ if role_of(s,u)!='owner' or not c or c.plan!='free' or c.pro_until or c.cutoff_date or s.query(Document.id).filter(Document.company_id==c.id,Document.kind!='opening').first():
+  x.state='done';s.commit();return False
+ return True
+def experience_event(s,u,action,window=60):
+ if len(action)>40:return
+ if window and s.query(UsageEvent.id).filter_by(user_id=u.id,action=action).filter(UsageEvent.created_at>=datetime.utcnow()-timedelta(seconds=window)).first():return
+ usage(s,u,action)
+def page_module(path):
+ normalized=path.strip('/') or 'dashboard'
+ if normalized.startswith(('masters/','documents/')):normalized='/'.join(normalized.split('/')[:2])
+ if normalized.startswith('documents/'):normalized=doc_module(normalized.split('/')[1])
+ return EXPERIENCE_MODULES.get(normalized,'')
+def track_error(req,status,detail):
+ # Best effort, independent of rolled-back ledger changes. No transaction data.
+ if req.method!='POST' or not (req.url.path.startswith('/documents/') or req.url.path=='/easy-start/transaction'):return
+ code=page_module('/'.join(req.url.path.split('/')[:3]))
+ if not code:return
+ try:
+  with Session() as session:
+   u=user(req,session);experience_event(session,u,'error:'+code+':'+es.classify_error(status,detail));session.commit()
+ except Exception:pass
 def go(path):return RedirectResponse(path,status_code=303)
 def page(req,s,title,**ctx):
  try:u=user(req,s)
@@ -287,7 +332,7 @@ def page(req,s,title,**ctx):
   usage(s,u,'report');s.commit()
  return tpl.TemplateResponse('app.html',{'request':req,'title':title,'user':u,'company':c,'cash':cash,'coa_labels':COA_LABELS,
   'today':business_today().isoformat(),'plan_label':sub['plan'],'pro_until':(c.pro_until if c else ''),'subscription':sub,
-  'app_version':APP_VERSION,'quota_rows':quota_rows(),'pro_price_label':PRO_PRICE_LABEL,'pro_monthly_price_label':PRO_MONTHLY_PRICE_LABEL,'can':can,'current_role':role,'doc_module':doc_module,**ctx})
+  'experience_mode':experience_mode(s,u) if u else 'complete','simple_paths':es.SIMPLE_PATHS,'experience_csrf':billing_token(req) if u else '', 'experience_module':page_module(req.url.path),'app_version':APP_VERSION,'quota_rows':quota_rows(),'pro_price_label':PRO_PRICE_LABEL,'pro_monthly_price_label':PRO_MONTHLY_PRICE_LABEL,'can':can,'current_role':role,'doc_module':doc_module,**ctx})
 ACCOUNTS=[('1000','Kas','cash'),('1010','Bank','bank'),('1100','Piutang Usaha','receivable'),('1200','Persediaan','asset'),('1500','Aset Tetap','asset'),('1590','Akumulasi Penyusutan','contra_asset'),('2000','Hutang Usaha','payable'),('3000','Modal','equity'),('3090','Opening Balance Equity','equity'),('3100','Laba Ditahan','equity'),('4000','Penjualan','income'),('4010','Retur Penjualan','contra_income'),('5000','HPP','cogs'),('6000','Beban Operasional','expense'),('6100','Beban Penyusutan','expense'),('1201','Selisih Persediaan','expense'),('1150','PPN Masukan','asset'),('2100','PPN Keluaran','liability')]
 def seed(s,cid):
  for code,name,typ in ACCOUNTS:s.add(Master(company_id=cid,kind='coa',code=code,name=name,extra=json.dumps({'type':typ,'system_code':code})))
@@ -557,6 +602,7 @@ def home(req:Request,period:str='',s=Depends(db)):
  except HTTPException:return go('/login')
  role,stored=role_permissions(s,u)
  if not is_allowed(role,stored,'dashboard'):return go('/settings/plan')
+ if welcome_pending(s,u):return go('/easy-start')
  cid=u.company_id;today=business_today();month=today.strftime('%Y-%m')
  docs=s.query(Document).filter_by(company_id=cid,status='posted').order_by(Document.date.desc(),Document.id.desc()).all()
  accounts={x.id:x for x in s.query(Master).filter_by(company_id=cid,kind='coa')}
@@ -630,7 +676,9 @@ def home(req:Request,period:str='',s=Depends(db)):
   recent.append(dict(number=d.number,kind=KINDS[d.kind],date=d.date,party=parties.get(d.party_id,''),amount=dec(amount) if amount is not None and d.kind!='transfer' else None,url=document_url(d)))
   if len(recent)>=6:break
  ui['recent']=recent
- return page(req,s,'Dashboard',ui=ui,sales=sales,profit=sales-expenses,receivables=receivables,payables=payables,docs=visible_docs[:8],doc_kinds=KINDS,months=months,cash_flow_days=cash_flow_days,top_expenses=top_expenses,profit_month={'income':current_sales,'expenses':current_expenses,'profit':current_sales-current_expenses},overdue_receivables=due['sale'],overdue_payables=due['purchase'],health=health,slow_stock=slow_stock)
+ company=s.get(Company,cid)
+ show_easy_invite=role=='owner' and company.plan=='free' and not company.pro_until and not company.cutoff_date and not docs and not s.get(UserExperience,u.id)
+ return page(req,s,'Dashboard',show_easy_invite=show_easy_invite,ui=ui,sales=sales,profit=sales-expenses,receivables=receivables,payables=payables,docs=visible_docs[:8],doc_kinds=KINDS,months=months,cash_flow_days=cash_flow_days,top_expenses=top_expenses,profit_month={'income':current_sales,'expenses':current_expenses,'profit':current_sales-current_expenses},overdue_receivables=due['sale'],overdue_payables=due['purchase'],health=health,slow_stock=slow_stock)
 @app.get('/ui/search')
 def ui_search(req:Request,q:str='',s=Depends(db)):
  u=user(req,s);role,stored=role_permissions(s,u)
@@ -775,7 +823,7 @@ def register(req:Request,name:str=Form(...),email:str=Form(...),password:str=For
  if len(password)<10:return invalid('Password minimal 10 karakter.')
  if not name.strip() or not company.strip():return invalid('Nama dan perusahaan wajib diisi.')
  if s.query(User).filter_by(email=email).first():return invalid('Email sudah terdaftar.')
- c=Company(name=company[:150]);s.add(c);s.flush();u=User(name=name[:120],email=email,password=ph.hash(password),company_id=c.id,whatsapp=phone);s.add(u);seed(s,c.id);s.flush();usage(s,u,'register');usage(s,u,'login');s.commit();req.session.clear();req.session['uid']=u.id;return go('/')
+ c=Company(name=company[:150]);s.add(c);s.flush();u=User(name=name[:120],email=email,password=ph.hash(password),company_id=c.id,whatsapp=phone);s.add(u);seed(s,c.id);s.flush();s.add(UserExperience(user_id=u.id,state='pending',mode='complete',new_account=True));usage(s,u,'register');usage(s,u,'login');s.commit();req.session.clear();req.session['uid']=u.id;return go('/')
 @app.get('/login')
 def loginpage(req:Request,s=Depends(db)):return page(req,s,'Login')
 @app.post('/login')
@@ -786,7 +834,7 @@ def login(req:Request,email:str=Form(...),password:str=Form(...),s=Depends(db)):
  except Exception:valid=False
  if not valid:raise HTTPException(401,'Email atau password salah')
  if u.suspended:raise HTTPException(403,'Akun ditangguhkan, hubungi admin')
- usage(s,u,'login');s.commit();req.session.clear();req.session['uid']=u.id;return go('/account/password' if u.must_change_password else '/')
+ usage(s,u,'login');usage(s,u,'login_return');s.commit();req.session.clear();req.session['uid']=u.id;return go('/account/password' if u.must_change_password else '/')
 @app.post('/logout')
 def logout(req:Request):req.session.clear();return go('/login')
 # Presets are recommendations; existing accounts are never overwritten.
@@ -1586,6 +1634,7 @@ async def document_add(req:Request,kind:str,number:str=Form(...),date_value:str=
   s.add(doc);s.flush();record_with_replay(s,u,doc)
   audit(s,u,'create','document',doc.id,doc.number)
   audit(s,u,'record','document',doc.id,doc.number)
+  experience_event(s,u,'saved:'+page_module('/documents/'+kind),window=0)
   s.commit()
  except Exception:
   s.rollback();raise
@@ -2232,6 +2281,139 @@ def platform_admin_login(req:Request,email:str=Form(...),password:str=Form(...),
 def platform_admin_logout(req:Request,csrf:str=Form('')):
  admin_required(req);admin_post_origin(req,csrf);req.session.clear();return go('/platform-admin/login')
 
+
+# Easy Start: optional presentation only; all real transactions use the ledger
+# engine and tenant permissions. Existing users are not backfilled.
+def guide_allowed(s,u,kind):
+ role,stored=role_permissions(s,u)
+ return kind in es.TASKS and is_allowed(role,stored,doc_module(kind),'view') and is_allowed(role,stored,doc_module(kind),'create')
+def guide_page(req,s,u,view,**ctx):
+ c=s.get(Company,u.company_id);role,stored=role_permissions(s,u)
+ can=lambda module,action='view':is_allowed(role,stored,module,action)
+ response=tpl.TemplateResponse('easy_start.html',dict(request=req,user=u,company=c,view=view,csrf=billing_token(req),
+  mode=experience_mode(s,u),pending=welcome_pending(s,u),tasks={k:v for k,v in es.TASKS.items() if guide_allowed(s,u,k)},
+  can=can,today=business_today().isoformat(),cash=cash,app_version=APP_VERSION,**ctx))
+ response.headers['Cache-Control']='private, no-store'
+ return response
+@app.get('/easy-start')
+def easy_start_page(req:Request,s=Depends(db)):
+ u=user(req,s);return guide_page(req,s,u,'welcome',module='welcome')
+@app.get('/settings/experience')
+def experience_settings(req:Request,s=Depends(db)):
+ u=user(req,s);return guide_page(req,s,u,'mode',module='mode')
+@app.post('/easy-start/choose')
+def experience_choose(req:Request,csrf:str=Form(...),choice:str=Form(...),mode:str=Form(''),s=Depends(db)):
+ u=user(req,s);billing_csrf(req,csrf)
+ if choice not in ('skip','demo','mode',*es.TASKS) or mode not in ('','simple','complete'):raise HTTPException(400,'Pilihan tidak valid')
+ if choice in es.TASKS and not guide_allowed(s,u,choice):raise HTTPException(403,'Hak akses transaksi tidak diizinkan')
+ x=s.get(UserExperience,u.id)
+ if not x:x=UserExperience(user_id=u.id,mode='complete',state='done');s.add(x)
+ x.state='done'
+ if mode:x.mode=mode;experience_event(s,u,'choice:'+mode)
+ experience_event(s,u,'choice:'+choice)
+ s.commit()
+ return go('/easy-start/transaction?kind='+choice if choice in es.TASKS else '/easy-start/demo' if choice=='demo' else '/')
+@app.get('/easy-start/demo')
+def easy_demo(req:Request,panel:str='dashboard',s=Depends(db)):
+ u=user(req,s)
+ if panel not in ('dashboard','invoice','delivery','stock','reports','journal'):panel='dashboard'
+ return guide_page(req,s,u,'demo',module='demo',panel=panel)
+def guide_form(req,s,u,kind,error='',values=None,status=200):
+ if not guide_allowed(s,u,kind):raise HTTPException(403,'Hak akses transaksi tidak diizinkan')
+ cid=u.company_id;role,stored=role_permissions(s,u)
+ allowed=lambda k:is_allowed(role,stored,'masters/'+k,'create')
+ all_rows=s.query(Master).filter_by(company_id=cid,active=True).order_by(Master.code).all()
+ grouped={k:[m for m in all_rows if m.kind==k] for k in ('coa','customer','item','warehouse')}
+ accounts=[x for x in grouped['coa'] if account_type(x) in ('cash','bank')]
+ counter=sorted((x for x in grouped['coa'] if account_type(x)==('income' if kind=='cash_in' else 'expense')),key=lambda x:(system_code(x)!=('4000' if kind=='cash_in' else '6000'),x.code))
+ customers=grouped['customer'] if kind=='sale' else []
+ items=[dict(id=x.id,name=x.name,code=x.code,price=json.loads(x.extra or '{}').get('sale_price','0'),type=json.loads(x.extra or '{}').get('type','goods')) for x in grouped['item']] if kind=='sale' else []
+ response=guide_page(req,s,u,'transaction',module='quick',kind=kind,error=error,values=values or {},accounts=accounts,counter=counter,customers=customers,items=items,warehouses=grouped['warehouse'],create_customer=allowed('customer'),create_item=allowed('item'),quick_nonce=(values or {}).get('quick_nonce') if len((values or {}).get('quick_nonce',''))==16 and all(ch in '0123456789ABCDEF' for ch in (values or {}).get('quick_nonce','')) else secrets.token_hex(8).upper())
+ response.status_code=status
+ return response
+@app.get('/easy-start/transaction')
+def easy_transaction(req:Request,kind:str='cash_in',s=Depends(db)):
+ u=user(req,s);return guide_form(req,s,u,kind)
+def quick_master(s,u,kind,name,extra):
+ authorize(s,u,'create','masters/'+kind)
+ name=str(name or '').strip()
+ if not name or len(name)>180:raise HTTPException(400,'Isi nama '+('pelanggan' if kind=='customer' else 'jasa')+' (maksimal 180 karakter).')
+ enforce_master_limit(s,u.company_id,kind)
+ # Explicit user-provided master data only. Codes are generated, not reused.
+ prefix='PLG-' if kind=='customer' else 'JASA-'
+ code=prefix+secrets.token_hex(5).upper()
+ row=Master(company_id=u.company_id,kind=kind,code=code,name=name,extra=json.dumps(extra))
+ s.add(row);s.flush();audit(s,u,'create',kind,row.id,code)
+ return row
+@app.post('/easy-start/transaction')
+async def save_easy_transaction(req:Request,s=Depends(db)):
+ u=user(req,s);f=await req.form();kind=str(f.get('kind',''));billing_csrf(req,f.get('csrf'))
+ if not guide_allowed(s,u,kind):raise HTTPException(403,'Hak akses transaksi tidak diizinkan')
+ values={k:str(f.get(k,''))[:180] for k in ('date','number','memo','amount','account','cash_bank_account','customer','customer_name','item','service_name','qty','price','warehouse','pay_method','due_date','tax_rate','quick_nonce')}
+ cid=u.company_id
+ try:
+  lock_company_ledger(s,cid)
+  date_value=transaction_date(f.get('date'))
+  prefix={'cash_in':'KM','cash_out':'KK','sale':'FJ'}[kind]
+  nonce=str(f.get('quick_nonce') or '')
+  if len(nonce)!=16 or any(ch not in '0123456789ABCDEF' for ch in nonce):raise HTTPException(400,'Form sudah tidak valid. Buka kembali formulir transaksi cepat.')
+  number=unique_document_number(s,cid,str(f.get('number') or '').strip() or prefix+'-'+date_value.replace('-','')+'-'+nonce)
+  enforce_document_limit(s,cid,kind,date_value)
+  party_id=warehouse_id=None
+  if kind in ('cash_in','cash_out'):
+   amount=dec(f.get('amount'))
+   if amount<=0:raise HTTPException(400,'Nominal harus lebih besar dari nol.')
+   account=account_for(s,cid,f.get('account') or '',('income',) if kind=='cash_in' else ('expense',))
+   bank=account_for(s,cid,f.get('cash_bank_account') or '',('cash','bank'))
+   payload={'amount':str(amount),'cash_bank_account':bank.code,'counter_lines':[{'account':account.code,'amount':str(amount)}]}
+  else:
+   price=dec(f.get('price'));qty=quantity_value(f.get('qty'));tax=dec(f.get('tax_rate'))
+   if price<=0 or qty<=0 or tax not in (ZERO,D('11'),D('12')):raise HTTPException(400,'Isi jumlah dan harga positif serta tarif PPN yang valid.')
+   if f.get('customer')=='new':
+    party=quick_master(s,u,'customer',f.get('customer_name'),{})
+   else:party=master(s,cid,'customer',form_id(f.get('customer')))
+   party_id=party.id
+   if f.get('item')=='new':
+    item=quick_master(s,u,'item',f.get('service_name'),{'type':'service','sale_price':str(price),'income_account':account_for(s,cid,'4000',('income',)).code,'expense_account':account_for(s,cid,'6000',('expense',)).code,'cogs_account':account_for(s,cid,'5000',('cogs',)).code})
+   else:item=master(s,cid,'item',form_id(f.get('item')))
+   if json.loads(item.extra or '{}').get('type','goods')=='goods':
+    warehouse_id=master(s,cid,'warehouse',form_id(f.get('warehouse'))).id
+   if f.get('pay_method') not in ('cash','credit'):raise HTTPException(400,'Pilih cara pembayaran.')
+   is_cash=f.get('pay_method')=='cash'
+   bank=account_for(s,cid,f.get('cash_bank_account') or '',('cash','bank')).code if is_cash else ''
+   due=transaction_date(f.get('due_date')) if not is_cash and f.get('due_date') else date_value
+   if due<date_value:raise HTTPException(400,'Tanggal jatuh tempo tidak boleh sebelum tanggal faktur.')
+   payload={'items':[{'item_id':item.id,'warehouse_id':warehouse_id or 0,'qty':str(qty),'price':str(price),'tax_rate':str(tax),'discount':'0'}],
+    'control_account':account_for(s,cid,'1100',('receivable',)).code,'invoice_discount':'0','due_date':due,'salesman_id':0,'pay_cash':is_cash,'cash_bank_account':bank}
+  doc=Document(company_id=cid,kind=kind,number=number,date=date_value,party_id=party_id,warehouse_id=warehouse_id,memo=str(f.get('memo') or '')[:1000],payload=json.dumps(payload))
+  s.add(doc);s.flush();record_with_replay(s,u,doc)
+  audit(s,u,'create','document',doc.id,doc.number);audit(s,u,'record','document',doc.id,doc.number)
+  experience_event(s,u,'saved:'+page_module('/documents/'+kind),window=0)
+  x=s.get(UserExperience,u.id)
+  if x:x.state='done'
+  s.commit()
+  return go('/easy-start/success?did='+str(doc.id))
+ except (HTTPException,IntegrityError) as exc:
+  s.rollback()
+  status=exc.status_code if isinstance(exc,HTTPException) else 409
+  msg=str(exc.detail) if isinstance(exc,HTTPException) else 'Nomor atau kode sudah digunakan. Coba kembali.'
+  experience_event(s,u,'error:'+page_module('/documents/'+kind)+':'+es.classify_error(status,msg));s.commit()
+  return guide_form(req,s,u,kind,msg,values,status)
+@app.get('/easy-start/success')
+def easy_success(req:Request,did:int,s=Depends(db)):
+ u=user(req,s);doc=owned(s,Document,did,u.company_id);authorize(s,u,'view',doc_module(doc.kind))
+ if doc.status!='posted' or doc.kind not in es.TASKS:raise HTTPException(404,'Transaksi tidak ditemukan')
+ return guide_page(req,s,u,'success',module='success',doc=doc,amount=dec(json.loads(doc.payload or '{}').get('amount',0)),task=es.TASKS[doc.kind])
+@app.post('/experience/event')
+def experience_track(req:Request,csrf:str=Form(...),event:str=Form(...),module:str=Form(''),device:str=Form(''),s=Depends(db)):
+ u=user(req,s);billing_csrf(req,csrf)
+ if event not in ('view','start') or module not in EXPERIENCE_LABELS:raise HTTPException(400,'Event tidak valid')
+ experience_event(s,u,event+':'+module)
+ if device in ('mobile','desktop','android'):experience_event(s,u,'device:'+device,window=3600)
+ s.commit()
+ return Response(status_code=204)
+
+
 def usage_time(v):
  return (v+timedelta(hours=7)).strftime('%d/%m/%Y %H:%M WIB') if v else 'Belum tercatat'
 def monitoring(s):
@@ -2244,23 +2426,57 @@ def monitoring(s):
  return events,audits
 def last_seen(events,audits,uid):
  dates=[v[1] for v in events.get(uid,{}).values()]+[v[2] for v in audits.get(uid,[])];return max((d for d in dates if d),default=None)
+def activation_snapshot(ev,au):
+ views={k:v for k,v in ev.items() if k.startswith('view:')}
+ starts={k:v for k,v in ev.items() if k.startswith('start:')}
+ saves={k:v for k,v in ev.items() if k.startswith('saved:')}
+ errors={k:v for k,v in ev.items() if k.startswith('error:')}
+ latest=lambda d:max(d.items(),key=lambda z:z[1][1],default=None)
+ saved=bool(saves or any(e=='document' and a in ('create','import','record') for a,e,_,_ in au))
+ return dict(welcome='view:welcome' in views,dashboard='view:dashboard' in views,
+  demo='view:demo' in views,opened=bool(any(k.startswith(('view:d_','view:m_','view:quick')) for k in views)),
+  started=bool(starts),saved=saved,report=bool(any(k.startswith('view:r_') for k in views) or 'report' in ev),
+  last_view=latest(views),last_error=latest(errors),device=latest({k:v for k,v in ev.items() if k.startswith('device:')}))
+def activation_cohort(s,events,audits):
+ now=datetime.utcnow()
+ cohort=s.query(UserExperience).filter(UserExperience.new_account==True,UserExperience.created_at>=now-timedelta(days=30)).all()
+ snapshots=[activation_snapshot(events.get(x.user_id,{}),audits.get(x.user_id,[])) for x in cohort]
+ mature={x.user_id:x.created_at for x in cohort if x.created_at<=now-timedelta(days=7)}
+ returned=set()
+ if mature:
+  rows=s.query(UsageEvent.user_id,UsageEvent.created_at).filter(UsageEvent.user_id.in_(list(mature)),UsageEvent.created_at>=min(mature.values()),or_(UsageEvent.action=='login_return',UsageEvent.action.like('view:%'))).all()
+  for uid,when in rows:
+   start=mature[uid]
+   if (when+timedelta(hours=7)).date()>(start+timedelta(hours=7)).date() and when<=start+timedelta(days=7):returned.add(uid)
+ return {'total':len(cohort),**{k:sum(x[k] for x in snapshots) for k in ('welcome','dashboard','demo','opened','started','saved','report')},'mature':len(mature),'returned':len(returned)}
+def experience_detail_html(ev,au):
+ snap=activation_snapshot(ev,au)
+ html=['<section><h2>Aktivasi penggunaan</h2><p>Diukur dari penggunaan nyata, bukan kewajiban mengatur semua master data.</p>']
+ for name,label in [('welcome','Panduan awal terbuka'),('dashboard','Dashboard berhasil terbuka'),('demo','Mencoba demo'),('opened','Membuka modul / transaksi cepat'),('started','Mulai mengisi formulir'),('saved','Berhasil mencatat transaksi'),('report','Membuka laporan')]:
+  html.append('<p>'+('✓ ' if snap[name] else '○ ')+label+(' — Tercatat' if snap[name] else ' — Belum tercatat')+'</p>')
+ for label,k in [('Halaman terakhir','last_view'),('Perangkat terakhir','device'),('Kendala terakhir','last_error')]:
+  item=snap[k]
+  html.append('<p><b>'+label+':</b> '+(escape(es.event_label(item[0],EXPERIENCE_LABELS))+' · '+usage_time(item[1][1]) if item else 'Belum terukur')+'</p>')
+ html.append('<p>Pelacakan halaman/perangkat/formulir mulai v3.8.0. Data sebelumnya belum tentu memiliki jejak ini. Kendala hanya dicatat sebagai kategori, tanpa isi transaksi.</p></section>')
+ return ''.join(html)
 @app.get('/platform-admin/user/{uid}/activity')
 def admin_activity(req:Request,uid:int,s=Depends(db)):
  admin_required(req);u=s.get(User,uid)
  if not u:raise HTTPException(404,'Pengguna tidak ditemukan')
  c=s.get(Company,u.company_id);events,audits=monitoring(s);ev=events.get(uid,{});au=audits.get(uid,[])
  def done(action,entity=None):return any(a==action and (entity is None or e==entity) for a,e,_,_ in au)
- steps=[('Akun terdaftar',True),('Login tercatat','login' in ev),('Tanggal mulai pakai perusahaan',bool(c and c.cutoff_date)),('Mengatur COA',any(e=='coa' and a in ('create','edit','preset','import') for a,e,_,_ in au)),('Input master data',any(e in ('customer','supplier','item') and a in ('create','import') for a,e,_,_ in au)),('Membuat / impor transaksi',done('create','document') or done('import','document')),('Mencatat jurnal/mutasi stok',done('record','document') or done('post','document')),('Membuka laporan','report' in ev)]
+ steps=[('Akun terdaftar',True),('Sesi login tercatat (termasuk daftar)','login' in ev),('Tanggal mulai pakai perusahaan',bool(c and c.cutoff_date)),('Mengatur COA',any(e=='coa' and a in ('create','edit','preset','import') for a,e,_,_ in au)),('Input master data',any(e in ('customer','supplier','item') and a in ('create','import') for a,e,_,_ in au)),('Membuat / impor transaksi',done('create','document') or done('import','document')),('Mencatat jurnal/mutasi stok',done('record','document') or done('post','document')),('Membuka laporan','report' in ev)]
  counts=s.query(Document.kind,func.count(Document.id)).filter_by(company_id=u.company_id).group_by(Document.kind).all()
  masters=s.query(Master.kind,func.count(Master.id)).filter_by(company_id=u.company_id).group_by(Master.kind).all()
  out=['<!doctype html><html lang="id"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Monitoring Aktivitas</title><style>body{font:15px system-ui;background:#f3f7f4;color:#183a2c;max-width:900px;margin:auto;padding:24px}section{background:white;padding:20px;margin:16px 0;border-radius:14px}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:8px;border-bottom:1px solid #ddd}a{color:#087e50}progress{width:100%;accent-color:#087e50}</style><a href="/platform-admin">← Panel Admin</a><h1>Monitoring Aktivitas</h1><section><h2>'+escape(u.email)+'</h2><p>'+escape(c.name if c else '-')+'</p><p>Daftar: '+usage_time(ev.get('register',(None,None))[0])+'<br>Login terakhir: '+usage_time(ev.get('login',(None,None))[1])+'<br>Aktivitas terakhir tercatat: '+usage_time(last_seen(events,audits,uid))+'</p></section>']
- n=sum(ok for _,ok in steps);out.append(f'<section><h2>Progress penggunaan: {n}/8 ({round(n/8*100)}%)</h2><progress value="{n}" max="8"></progress>')
+ out.append(experience_detail_html(ev,au))
+ n=sum(ok for _,ok in steps);out.append(f'<section><h2>Checklist pengaturan (opsional): {n}/8 ({round(n/8*100)}%)</h2><progress value="{n}" max="8"></progress>')
  for label,ok in steps:out.append('<p>'+('✓ ' if ok else '○ ')+escape(label)+(' — Selesai' if ok else ' — Belum tercatat')+'</p>')
  out.append('</section><section><h2>Statistik perusahaan (semua anggota)</h2><table>')
  for k,n in masters+counts:out.append(f'<tr><td>{escape(k)}</td><td>{n}</td></tr>')
  out.append('</table></section><section><h2>50 aktivitas terakhir pengguna</h2><table><tr><th>Waktu WIB</th><th>Tindakan</th><th>Modul</th></tr>')
  rows=[(x.created_at,x.action,x.entity) for x in s.query(Activity).filter_by(user_id=uid,company_id=u.company_id).order_by(Activity.created_at.desc()).limit(50)]+[(x.created_at,x.action,'aplikasi') for x in s.query(UsageEvent).filter_by(user_id=uid,company_id=u.company_id).order_by(UsageEvent.created_at.desc()).limit(50)]
- for when,action,entity in sorted(rows,key=lambda r:r[0] or datetime.min,reverse=True)[:50]:out.append(f'<tr><td>{usage_time(when)}</td><td>{escape(action or "")}</td><td>{escape(entity or "")}</td></tr>')
+ for when,action,entity in sorted(rows,key=lambda r:r[0] or datetime.min,reverse=True)[:50]:out.append(f'<tr><td>{usage_time(when)}</td><td>{escape(es.event_label(action or '',EXPERIENCE_LABELS))}</td><td>{escape(entity or "")}</td></tr>')
  out.append('</table><p>Riwayat login dan laporan mulai tercatat sejak v2.3. Tidak menampilkan nominal atau isi transaksi.</p></section></html>');return HTMLResponse(''.join(out))
 
 def admin_html(req,s,notice=''):
@@ -2278,6 +2494,12 @@ def admin_html(req,s,notice=''):
  active=sum(bool(last_seen(events,audits,u.id) and last_seen(events,audits,u.id)>=datetime.utcnow()-timedelta(days=7)) for u in users)
  pro=sum(is_pro(s,c.id) for c in companies)
  out.append(f'<section><h2>Ringkasan penggunaan</h2><p>Total pengguna: <b>{len(users)}</b> · Perusahaan FREE: <b>{len(companies)-pro}</b> · PRO: <b>{pro}</b> · Pengguna aktif tercatat 7 hari: <b>{active}</b></p></section>')
+ funnel=activation_cohort(s,events,audits)
+ out.append('<section><h2>Aktivasi akun baru · 30 hari terakhir</h2><p>Hanya pendaftar sejak v3.8.0. Pengguna lama tidak dihitung dalam funnel baru.</p><table><tr><th>Tahap</th><th>Pengguna</th></tr>')
+ for key,label in [('total','Terdaftar'),('welcome','Panduan awal terbuka'),('dashboard','Dashboard terbuka'),('demo','Mencoba demo'),('opened','Membuka modul'),('started','Mulai mengisi'),('saved','Transaksi berhasil dicatat'),('report','Membuka laporan')]:
+  n=funnel[key];percent=f' ({round(n/funnel["total"]*100)}%)' if funnel['total'] else ''
+  out.append(f'<tr><td>{label}</td><td>{n}{percent}</td></tr>')
+ out.append(f'</table><p>Kembali di hari berbeda dalam 7 hari pertama: <b>{funnel["returned"]}/{funnel["mature"]}</b> akun yang sudah melewati masa observasi 7 hari.</p><p class="muted">Tahapan dapat tidak berurutan (misalnya langsung membuat transaksi). Browser yang memblokir JavaScript bisa tidak tercatat pada tahap tampilan.</p></section>')
  with_phone=sum(bool(contact_phone(u.whatsapp)) for u in users)
  out.append(f'<section><h2>Kontak Pendaftar</h2><p><b>{with_phone}</b> pengguna memiliki nomor WhatsApp · <b>{len(users)-with_phone}</b> belum diisi</p><a href="/platform-admin/contacts" style="display:inline-block;background:#087f51;color:white;padding:10px 14px;border-radius:8px;text-decoration:none">Kelola Kontak Pendaftar</a></section>')
  out.append('<section class="scroll"><table><tr><th>Perusahaan</th><th>Pengguna</th><th>Paket</th><th>PRO sampai</th><th>Tindakan</th></tr>')

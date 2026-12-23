@@ -8,8 +8,8 @@
   else root.AcisNumbers=api;
 })(typeof globalThis==='object'?globalThis:this, function(){
   'use strict';
-  const quantities=new Set(['qty[]','single_qty','opening_qty']);
-  const amounts=new Set(['price[]','discount[]','invoice_discount','debit[]','credit[]','amount','counter_amount[]','single_amount','opening_balance','opening_unit_cost','sale_price','asset_cost','asset_residual']);
+  const quantities=new Set(['qty','qty[]','single_qty','opening_qty']);
+  const amounts=new Set(['price','price[]','discount[]','invoice_discount','debit[]','credit[]','amount','counter_amount[]','single_amount','opening_balance','opening_unit_cost','sale_price','asset_cost','asset_residual']);
   const ready=new WeakSet(), forms=new WeakSet(), extraErrors=new WeakMap(), invalidPastes=new WeakMap();
   const kindFor=name=>quantities.has(name)?'qty':amounts.has(name)?'money':null;
   const grouping=n=>n.replace(/\B(?=(\d{3})+(?!\d))/g,'.');
